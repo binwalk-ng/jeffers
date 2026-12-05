@@ -46,13 +46,12 @@ impl From<NamePolicyChoice> for NamePolicy {
     }
 }
 
-/// A fast, safe, cross-platform JFFS2 extraction tool.
+/// Cross-platform JFFS2 filesystem extraction tool.
 #[derive(Debug, Parser)]
 #[command(
     name = "jeffers",
     version,
-    about = "A fast, safe, cross-platform JFFS2 filesystem extraction tool",
-    long_about = None,
+    about = "Cross-platform JFFS2 filesystem extraction tool",
     disable_help_subcommand = true
 )]
 #[allow(clippy::struct_excessive_bools)]
@@ -192,13 +191,7 @@ pub fn run(cli: &Cli) -> Result<()> {
     if cli.list {
         let tree = build_tree(&index);
         for entry in &tree.entries {
-            let path = entry
-                .path
-                .iter()
-                .map(|component| String::from_utf8_lossy(component))
-                .collect::<Vec<_>>()
-                .join("/");
-            println!("{path}");
+            println!("{}", crate::extract::format_path(&entry.path));
         }
         return Ok(());
     }

@@ -18,15 +18,6 @@ pub enum Endianness {
 }
 
 impl Endianness {
-    /// Human-readable name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Little => "little",
-            Self::Big => "big",
-        }
-    }
-
     /// Symbol used by Jefferson in its CLI output.
     #[must_use]
     pub const fn symbol(self) -> &'static str {

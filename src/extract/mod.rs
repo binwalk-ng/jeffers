@@ -135,7 +135,7 @@ pub fn extract(
                 return Err(Error::InvalidImage(format!(
                     "missing inode {} for {}",
                     entry.ino,
-                    display_path(&entry.path)
+                    format_path(&entry.path)
                 )));
             };
 
@@ -164,7 +164,7 @@ pub fn extract(
                     debug!(
                         "skipping {:?} entry {}",
                         entry.kind,
-                        display_path(&entry.path)
+                        format_path(&entry.path)
                     );
                     return Ok(EntryOutcome::Ignored);
                 }
@@ -174,7 +174,7 @@ pub fn extract(
 
         match result {
             Ok(EntryOutcome::Extracted) => {
-                debug!("extracted {}", display_path(&entry.path));
+                debug!("extracted {}", format_path(&entry.path));
                 report.extracted += 1;
             }
             Ok(EntryOutcome::Ignored) => {
@@ -184,7 +184,7 @@ pub fn extract(
                 if options.strict_crc && matches!(err, Error::CrcMismatch { .. }) {
                     return Err(err);
                 }
-                warn!("{}: {err}", display_path(&entry.path));
+                warn!("{}: {err}", format_path(&entry.path));
                 report.skipped += 1;
                 report.warnings += 1;
             }
@@ -763,7 +763,7 @@ fn file_times(atime: u32, mtime: u32) -> std::fs::FileTimes {
         .set_modified(mtime)
 }
 
-fn display_path(components: &[Vec<u8>]) -> String {
+pub(crate) fn format_path(components: &[Vec<u8>]) -> String {
     components
         .iter()
         .map(|component| String::from_utf8_lossy(component))

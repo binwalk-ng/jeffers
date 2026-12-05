@@ -2,25 +2,13 @@
 name = "jeffers"
 version = "0.1.0"
 edition = "2024"
-description = "A fast, safe, cross-platform JFFS2 filesystem extraction tool"
+description = "Cross-platform JFFS2 filesystem extraction tool"
 license = "MIT"
 repository = "https://github.com/binwalk-ng/jeffers"
 readme = "README.md"
 keywords = ["jffs2", "filesystem", "firmware", "forensics", "extraction"]
-categories = [
-  "command-line-utilities",
-  "filesystem",
-  "parser-implementations",
-]
+categories = ["command-line-utilities", "filesystem", "parser-implementations"]
 include = ["src/**/*", "tests/**/*", "LICENSE", "README.md", "Cargo.toml"]
-
-[lib]
-name = "jeffers"
-path = "src/lib.rs"
-
-[[bin]]
-name = "jeffers"
-path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

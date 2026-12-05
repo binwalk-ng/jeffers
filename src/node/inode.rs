@@ -138,10 +138,4 @@ impl Inode {
             data_range: payload_start..payload_end,
         })
     }
-
-    /// Whether this inode has an empty data extent.
-    #[must_use]
-    pub const fn has_data(&self) -> bool {
-        self.dsize > 0 || self.csize > 0
-    }
 }

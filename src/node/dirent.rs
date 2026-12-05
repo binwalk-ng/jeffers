@@ -1,7 +1,6 @@
 //! Directory entry nodes.
 
 use std::mem::offset_of;
-use std::ops::Range;
 
 use zerocopy::FromBytes;
 
@@ -87,12 +86,5 @@ impl Dirent {
             name,
             offset,
         })
-    }
-
-    /// Range of the name within the node buffer.
-    #[must_use]
-    pub fn name_range(&self, offset: u64) -> Range<usize> {
-        let start = usize::try_from(offset).unwrap_or(usize::MAX) + DIRENT_HEADER_SIZE;
-        start..start.saturating_add(self.name.len())
     }
 }
