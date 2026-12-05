@@ -263,29 +263,65 @@ fn name_policy_error_aborts_on_unsafe_names() {
 }
 
 #[test]
-fn orphan_dirents_are_not_extracted() {
+fn orphan_dirents_are_extracted_at_relative_paths() {
     let mut builder = ImageBuilder::new(Endianness::Little);
     builder.dirent(99, 1, 3, b"orphan", DT_REG);
     builder.inode(&InodeSpec::file(3, b"orphan"));
 
     let extraction = run(&builder.finish(), &ExtractOptions::default());
 
-    assert_eq!(extraction.report.extracted, 0);
+    assert_eq!(extraction.report.skipped, 0);
     assert!(extraction.report.tree.orphans >= 1);
-    assert!(!extraction.path("orphan").exists());
+    assert_eq!(
+        fs::read(extraction.path("orphan")).expect("orphan"),
+        b"orphan"
+    );
 }
 
 #[test]
-fn directory_cycles_terminate() {
-    let mut builder = base_image(Endianness::Little);
-    builder.add_dir(1, b"a", 2);
-    builder.add_dir(2, b"b", 3);
-    builder.dirent(3, 1, 2, b"loop", common::DT_DIR);
+fn orphan_parent_chain_is_used_as_relative_path() {
+    let mut builder = ImageBuilder::new(Endianness::Little);
+    builder.dirent(1, 1, 2, b"known", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(2));
+    builder.dirent(99, 1, 3, b"lost", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(3));
+    builder.dirent(3, 1, 4, b"child", DT_REG);
+    builder.inode(&InodeSpec::file(4, b"content"));
 
     let extraction = run(&builder.finish(), &ExtractOptions::default());
 
-    assert!(extraction.report.tree.cycles >= 1);
-    assert!(extraction.path("a/b/loop").is_dir());
+    assert_eq!(
+        fs::read(extraction.path("lost/child")).expect("lost/child"),
+        b"content"
+    );
+}
+
+#[test]
+fn orphan_directory_cycles_terminate() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(3, 1, 2, b"loop", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(2));
+    builder.dirent(2, 1, 3, b"back", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(3));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.tree.entries <= 2);
+    assert!(extraction.path("back/loop").is_dir());
+    assert!(extraction.path("loop/back").is_dir());
+}
+
+#[test]
+fn rename_does_not_leave_the_old_name_behind() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"old", DT_REG);
+    builder.dirent(1, 2, 3, b"new", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"content"));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(!extraction.path("old").exists());
+    assert_eq!(fs::read(extraction.path("new")).expect("new"), b"content");
 }
 
 #[test]
@@ -424,13 +460,12 @@ fn extracts_legacy_symlink_with_zero_isize() {
 }
 
 #[test]
-fn hardlinked_directories_do_not_expand_exponentially() {
+fn duplicate_inodes_keep_only_the_newest_dirent() {
     const DEPTH: u32 = 20;
 
     let mut builder = base_image(Endianness::Little);
-    // The root contains two names for the same directory inode, and each
-    // directory below it does the same. Without visited-inode tracking this
-    // would produce 2^DEPTH entries.
+    // Every name below the root points at the same inode as its sibling, but
+    // with a lower version. Only the newest name per inode may be materialised.
     builder.dirent(1, 1, 2, b"a", common::DT_DIR);
     builder.dirent(1, 2, 2, b"b", common::DT_DIR);
     builder.inode(&InodeSpec::dir(2));
@@ -446,12 +481,11 @@ fn hardlinked_directories_do_not_expand_exponentially() {
 
     let extraction = run(&builder.finish(), &ExtractOptions::default());
 
-    assert!(
-        extraction.report.tree.entries < 2 * DEPTH as usize + 16,
-        "unexpected entry count: {}",
-        extraction.report.tree.entries
-    );
-    assert!(extraction.report.tree.warnings > 0);
+    assert_eq!(extraction.report.tree.entries, DEPTH as usize + 1);
+    assert!(!extraction.path("a").exists());
+    assert!(extraction.path("b").is_dir());
+    let deepest = format!("b/{}", "y/".repeat(DEPTH as usize - 1) + "y");
+    assert!(extraction.path(&deepest).is_dir());
 }
 
 #[test]

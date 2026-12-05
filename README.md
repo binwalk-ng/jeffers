@@ -2,7 +2,7 @@
 
 A fast, safe, cross-platform JFFS2 filesystem extraction tool, written in Rust.
 
-`jeffers` is a reimplementation of [jefferson](https://github.com/onekey-sec/jefferson) in Rust. It aims for compatible output while adding stricter validation of malformed images.
+`jeffers` is a reimplementation of [jefferson](https://github.com/onekey-sec/jefferson) in Rust. It aims for compatible extraction results while adding stricter validation of malformed images. A few behaviours are deliberately different; see [Differences from Jefferson](#differences-from-jefferson).
 
 ## Status
 
@@ -57,6 +57,30 @@ The CLI is intentionally compatible with Jefferson:
 `--max-file-size` bounds reconstructed files and in-memory buffers, while
 `--max-extent-size` bounds per-node decompression independently of the file
 size. Both accept `0` to disable the limit.
+
+## Differences from Jefferson
+
+`jeffers` reproduces Jefferson's on-disk parsing and extracts the same files,
+directories, symlinks and device nodes for well-formed images. The following
+behaviours are intentional differences, not bugs:
+
+| Area | Jefferson | `jeffers` |
+| --- | --- | --- |
+| `--force` | Only bypasses the "destination exists" check; existing entries under the destination are kept. | Existing files, symlinks and device nodes at extraction targets are removed and replaced. |
+| Symlink/device versions | Uses the oldest inode version's payload. | Uses the newest inode version's payload. |
+| Timestamps and directory modes | Not restored; only regular-file modes are changed. | Restored by default (`--no-preserve-times`, `--no-preserve-mode` to disable). |
+| Console output | `dumping fs to …`, inode count then dirent count, then `writing S_IS…` lines. | Adds an `endianness:` line, prints dirent count first and a final summary; `-v` levels map to log levels rather than per-node dumps. |
+| CRC checks | Only header CRCs are enforced; data CRC is computed over compressed bytes. | Node, name and data CRCs are checked (warnings by default, `--strict-crc` to fail); data CRC is computed over decompressed bytes as specified by JFFS2. |
+| Unsupported compression | Writes the raw compressed bytes as file content. | Skips the entry with a warning. |
+| Unknown node types | Silently ignores summary/xattr/xref and unrecognised node types; its `Unknown node type` branch is unreachable. | Counts them silently. |
+| Byte order | Uses the first two bytes, then assumes big-endian. | Falls back to probing up to 1 MiB of node headers. |
+| Non-UTF-8 names | Aborts with a decode error. | Preserved on Unix; sanitized on Windows. |
+| Extra flags | — | `--endian`, `--strict-crc`, `--ignore-crc`, `--list`, `--dry-run`, `--name-policy`, `--max-file-size`, `--max-extent-size`, `--preserve-owner`. |
+
+Dirent resolution follows Jefferson's per-inode "newest version wins" rule, so
+a rename does not leave its old name behind as a stale file. As an addition,
+dirents whose parent chain never reaches the root are extracted at their
+longest known relative path instead of being discarded.
 
 ## Platform support
 
