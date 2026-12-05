@@ -71,7 +71,8 @@ impl NodeHeader {
     /// Whether the header CRC is correct.
     #[must_use]
     pub fn hdr_crc_ok(&self, bytes: &[u8]) -> bool {
-        bytes.len() >= 8 && mtd_crc(&bytes[..8]) == self.hdr_crc
+        let crc_len = std::mem::offset_of!(RawNodeHeader, hdr_crc);
+        bytes.len() >= crc_len && mtd_crc(&bytes[..crc_len]) == self.hdr_crc
     }
 
     /// Whether the magic is a known JFFS2 magic value.

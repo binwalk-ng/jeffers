@@ -40,7 +40,7 @@ impl Image {
     pub fn open(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path)?;
         if metadata.len() == 0 {
-            return Err(Error::InvalidImage("image is empty".into()));
+            return Err(Error::EmptyImage);
         }
 
         let file = File::open(path)?;

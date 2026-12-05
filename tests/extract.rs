@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use jeffers::compression::{COMPR_LZO, COMPR_RTIME, COMPR_ZLIB};
+use jeffers::compression::{COMPR_LZMA, COMPR_LZMA_NO_SIZE, COMPR_LZO, COMPR_RTIME, COMPR_ZLIB};
 use jeffers::structures::Endianness;
-use jeffers::{ExtractOptions, ExtractReport, detect_endian, extract, scan};
+use jeffers::{ExtractOptions, ExtractReport, NamePolicy, detect_endian, extract, scan};
 use tempfile::TempDir;
 
 use common::{DT_REG, ImageBuilder, InodeSpec};
@@ -173,6 +173,134 @@ fn decompresses_supported_codecs() {
         b"hello, lzo world!"
     );
     assert_eq!(fs::read(extraction.path("rtime")).expect("rtime"), b"abc");
+}
+
+/// Raw LZMA stream for `LZMA_TEXT` with `lc=0, lp=0, pb=0, dict=8 KiB`.
+const LZMA_BLOCK: &[u8] = &[
+    0x00, 0x34, 0x1a, 0x72, 0x61, 0x72, 0x04, 0x50, 0x51, 0x2e, 0x87, 0xf5, 0x04, 0x32, 0xe2, 0x03,
+    0x78, 0xce, 0xca, 0x8c, 0xff, 0xff, 0xd5, 0xae, 0x00, 0x00,
+];
+const LZMA_TEXT: &[u8] = b"hello jffs2 lzma";
+
+#[test]
+fn decompresses_both_lzma_variants() {
+    let mut builder = base_image(Endianness::Little);
+
+    builder.dirent(1, 1, 3, b"lzma", DT_REG);
+    builder.inode(&InodeSpec::compressed(3, COMPR_LZMA, LZMA_BLOCK, LZMA_TEXT));
+
+    let mut partial = vec![0x00, 0x00, 0x20, 0x00, 0x00];
+    partial.extend_from_slice(LZMA_BLOCK);
+    builder.dirent(1, 1, 4, b"lzma_no_size", DT_REG);
+    builder.inode(&InodeSpec::compressed(
+        4,
+        COMPR_LZMA_NO_SIZE,
+        &partial,
+        LZMA_TEXT,
+    ));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(fs::read(extraction.path("lzma")).expect("lzma"), LZMA_TEXT);
+    assert_eq!(
+        fs::read(extraction.path("lzma_no_size")).expect("lzma_no_size"),
+        LZMA_TEXT
+    );
+}
+
+#[test]
+fn caps_extent_size_independently_of_file_size() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"huge", DT_REG);
+    builder.inode(&InodeSpec::zeros(3, 1 << 20).with_isize(1));
+
+    let extraction = run(
+        &builder.finish(),
+        &ExtractOptions {
+            max_file_size: 1024,
+            ..ExtractOptions::default()
+        },
+    );
+
+    assert!(extraction.report.skipped >= 1);
+    assert!(!extraction.path("huge").exists());
+}
+
+#[test]
+fn name_policy_error_aborts_on_unsafe_names() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"..", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"evil"));
+
+    let image = builder.finish();
+    let index = scan(&image, detect_endian(&image)).expect("scan succeeds");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let options = ExtractOptions {
+        name_policy: NamePolicy::Error,
+        ..ExtractOptions::default()
+    };
+
+    let err = extract(&image, &index, &temp.path().join("out"), &options)
+        .expect_err("unsafe name should abort");
+    assert!(matches!(err, jeffers::Error::UnsafePath(_)));
+}
+
+#[test]
+fn orphan_dirents_are_not_extracted() {
+    let mut builder = ImageBuilder::new(Endianness::Little);
+    builder.dirent(99, 1, 3, b"orphan", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"orphan"));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(extraction.report.extracted, 0);
+    assert!(extraction.report.tree.orphans >= 1);
+    assert!(!extraction.path("orphan").exists());
+}
+
+#[test]
+fn directory_cycles_terminate() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_dir(1, b"a", 2);
+    builder.add_dir(2, b"b", 3);
+    builder.dirent(3, 1, 2, b"loop", common::DT_DIR);
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.tree.cycles >= 1);
+    assert!(extraction.path("a/b/loop").is_dir());
+}
+
+#[test]
+fn accepts_old_magic_nodes() {
+    let mut builder = ImageBuilder::new(Endianness::Little);
+    builder.use_old_magic();
+    builder.inode(&InodeSpec::dir(1));
+    builder.add_file(1, b"file", 3, b"old magic");
+
+    let image = builder.finish();
+    assert_eq!(detect_endian(&image), Endianness::Little);
+
+    let index = scan(&image, Endianness::Little).expect("scan succeeds");
+    assert!(index.stats.old_magic >= 1);
+
+    let extraction = run(&image, &ExtractOptions::default());
+    assert_eq!(
+        fs::read(extraction.path("file")).expect("file"),
+        b"old magic"
+    );
+}
+
+#[test]
+fn invalid_device_payload_is_skipped() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"dev", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"\x00").with_mode(0o020_644));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 1);
+    assert!(!extraction.path("dev").exists());
 }
 
 #[test]

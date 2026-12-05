@@ -1,5 +1,6 @@
 //! Inode nodes.
 
+use std::mem::offset_of;
 use std::ops::Range;
 
 use zerocopy::FromBytes;
@@ -133,7 +134,7 @@ impl Inode {
             usercompr: raw.usercompr,
             flags: raw.flags.get(endian),
             data_crc: raw.data_crc.get(endian),
-            node_crc_ok: mtd_crc(&bytes[..60]) == node_crc,
+            node_crc_ok: mtd_crc(&bytes[..offset_of!(RawInode, data_crc)]) == node_crc,
             data_range: payload_start..payload_end,
         })
     }

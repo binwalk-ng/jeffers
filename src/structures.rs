@@ -26,6 +26,15 @@ impl Endianness {
             Self::Big => "big",
         }
     }
+
+    /// Symbol used by Jefferson in its CLI output.
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Little => "<",
+            Self::Big => ">",
+        }
+    }
 }
 
 impl fmt::Display for Endianness {

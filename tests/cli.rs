@@ -103,8 +103,8 @@ fn existing_destination_requires_force() {
         .arg(&dest)
         .arg(&image)
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("already exists"));
+        .code(255)
+        .stdout(predicate::str::contains("Destination path already exists!"));
 
     Command::cargo_bin("jeffers")
         .expect("binary")

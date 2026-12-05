@@ -18,6 +18,10 @@ pub enum Error {
     #[error("invalid JFFS2 image: {0}")]
     InvalidImage(String),
 
+    /// The input image is empty.
+    #[error("image is empty")]
+    EmptyImage,
+
     /// A node is structurally invalid.
     #[error("corrupt node at offset {offset:#x}: {reason}")]
     CorruptNode {
@@ -65,4 +69,18 @@ pub enum Error {
         /// Requested allocation size.
         size: u64,
     },
+}
+
+impl Error {
+    /// Process exit code compatible with Jefferson.
+    ///
+    /// Jefferson exits with `-1` (255) when the destination already exists or
+    /// the image is empty, and with `1` for other failures.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::DestinationExists(_) | Self::EmptyImage => 255,
+            _ => 1,
+        }
+    }
 }

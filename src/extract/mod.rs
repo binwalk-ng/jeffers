@@ -57,7 +57,7 @@ impl Default for ExtractOptions {
             preserve_mode: true,
             preserve_times: true,
             preserve_owner: false,
-            max_file_size: u64::from(u32::MAX),
+            max_file_size: 1 << 30,
             name_policy: NamePolicy::default(),
         }
     }
@@ -87,6 +87,11 @@ struct DeferredDir {
     gid: u16,
     atime: u32,
     mtime: u32,
+}
+
+enum EntryOutcome {
+    Extracted,
+    Ignored,
 }
 
 /// Extract an indexed JFFS2 image into `dest`.
@@ -121,7 +126,7 @@ pub fn extract(
             continue;
         };
 
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<EntryOutcome> {
             ensure_parent(&destination, &target)?;
             let Some(view) = index.inodes_for(entry.ino).and_then(InodeView::new) else {
                 return Err(Error::InvalidImage(format!(
@@ -158,16 +163,19 @@ pub fn extract(
                         entry.kind,
                         display_path(&entry.path)
                     );
-                    return Ok(());
+                    return Ok(EntryOutcome::Ignored);
                 }
             }
-            Ok(())
+            Ok(EntryOutcome::Extracted)
         })();
 
         match result {
-            Ok(()) => {
+            Ok(EntryOutcome::Extracted) => {
                 debug!("extracted {}", display_path(&entry.path));
                 report.extracted += 1;
+            }
+            Ok(EntryOutcome::Ignored) => {
+                report.skipped += 1;
             }
             Err(err) => {
                 warn!("{}: {err}", display_path(&entry.path));

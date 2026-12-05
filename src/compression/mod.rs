@@ -134,4 +134,29 @@ mod tests {
             b"hello, lzo world!"
         );
     }
+
+    /// Raw LZMA stream for `LZMA_TEXT` with `lc=0, lp=0, pb=0, dict=8 KiB`.
+    const LZMA_BLOCK: &[u8] = &[
+        0x00, 0x34, 0x1a, 0x72, 0x61, 0x72, 0x04, 0x50, 0x51, 0x2e, 0x87, 0xf5, 0x04, 0x32, 0xe2,
+        0x03, 0x78, 0xce, 0xca, 0x8c, 0xff, 0xff, 0xd5, 0xae, 0x00, 0x00,
+    ];
+    const LZMA_TEXT: &[u8] = b"hello jffs2 lzma";
+
+    #[test]
+    fn lzma_without_header() {
+        assert_eq!(
+            decompress(COMPR_LZMA, LZMA_BLOCK, LZMA_TEXT.len()).unwrap(),
+            LZMA_TEXT
+        );
+    }
+
+    #[test]
+    fn lzma_with_partial_header() {
+        let mut stream = vec![0x00, 0x00, 0x20, 0x00, 0x00];
+        stream.extend_from_slice(LZMA_BLOCK);
+        assert_eq!(
+            decompress(COMPR_LZMA_NO_SIZE, &stream, LZMA_TEXT.len()).unwrap(),
+            LZMA_TEXT
+        );
+    }
 }

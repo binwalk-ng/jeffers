@@ -21,6 +21,6 @@ pub mod scan;
 pub mod structures;
 
 pub use error::{Error, Result};
-pub use extract::{ExtractOptions, ExtractReport, extract};
+pub use extract::{ExtractOptions, ExtractReport, NamePolicy, extract};
 pub use image::Image;
 pub use scan::{NodeIndex, ScanStats, detect_endian, scan};

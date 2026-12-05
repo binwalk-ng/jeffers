@@ -54,11 +54,11 @@ pub fn read_inode_data(
         if node.dsize == 0 {
             continue;
         }
-        let data = node_data(image, node, options)?;
         let start = node.offset as usize;
         if start >= out.len() {
             continue;
         }
+        let data = node_data(image, node, options)?;
         let count = data.len().min(out.len() - start);
         out[start..start + count].copy_from_slice(&data[..count]);
     }
@@ -118,6 +118,8 @@ const fn check_size(size: u64, options: &ExtractOptions) -> Result<()> {
 }
 
 fn node_data(image: &[u8], node: &Inode, options: &ExtractOptions) -> Result<Vec<u8>> {
+    check_extent_size(node, options)?;
+
     let compressed = image
         .get(node.data_range.clone())
         .ok_or_else(|| Error::CorruptNode {
@@ -128,6 +130,17 @@ fn node_data(image: &[u8], node: &Inode, options: &ExtractOptions) -> Result<Vec
     let data = compression::decompress(node.compr, compressed, node.dsize as usize)?;
     verify_data_crc(node, &data, options)?;
     Ok(data)
+}
+
+const fn check_extent_size(node: &Inode, options: &ExtractOptions) -> Result<()> {
+    let dsize = node.dsize as u64;
+    if options.max_file_size > 0 && dsize > options.max_file_size {
+        return Err(Error::LimitExceeded {
+            value: dsize,
+            limit: options.max_file_size,
+        });
+    }
+    Ok(())
 }
 
 fn verify_data_crc(node: &Inode, data: &[u8], options: &ExtractOptions) -> Result<()> {

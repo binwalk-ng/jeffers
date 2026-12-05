@@ -10,7 +10,8 @@ use std::mem::{offset_of, size_of};
 use jeffers::compression::{COMPR_NONE, COMPR_ZERO};
 use jeffers::crc::{crc_of_zeros, mtd_crc};
 use jeffers::node::{
-    JFFS2_MAGIC, NODETYPE_DIRENT, NODETYPE_INODE, RawDirent, RawInode, RawNodeHeader,
+    JFFS2_MAGIC, JFFS2_OLD_MAGIC, NODETYPE_DIRENT, NODETYPE_INODE, RawDirent, RawInode,
+    RawNodeHeader,
 };
 use jeffers::structures::Endianness;
 use jeffers::structures::dyn_endian::{U16, U32};
@@ -158,11 +159,19 @@ impl<'a> InodeSpec<'a> {
         self.data_crc = crc;
         self
     }
+
+    /// Override the Unix mode.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: u32) -> Self {
+        self.mode = mode;
+        self
+    }
 }
 
 /// Builder for synthetic JFFS2 images.
 pub struct ImageBuilder {
     endian: Endianness,
+    magic: u16,
     image: Vec<u8>,
 }
 
@@ -172,8 +181,36 @@ impl ImageBuilder {
     pub fn new(endian: Endianness) -> Self {
         Self {
             endian,
+            magic: JFFS2_MAGIC,
             image: Vec::new(),
         }
+    }
+
+    /// Emit subsequent nodes using the old JFFS2 magic value.
+    pub fn use_old_magic(&mut self) -> &mut Self {
+        self.magic = JFFS2_OLD_MAGIC;
+        self
+    }
+
+    /// Append a bare node header, optionally with a deliberately bad CRC.
+    pub fn raw_header(&mut self, nodetype: u16, totlen: u32, corrupt_crc: bool) -> &mut Self {
+        let mut node = RawNodeHeader::new_zeroed();
+        node.magic = self.u16(self.magic);
+        node.nodetype = self.u16(nodetype);
+        node.totlen = self.u32(totlen);
+
+        let crc_len = offset_of!(RawNodeHeader, hdr_crc);
+        let crc = mtd_crc(&node.as_bytes()[..crc_len]);
+        node.hdr_crc = self.u32(if corrupt_crc { !crc } else { crc });
+
+        self.image.extend_from_slice(node.as_bytes());
+        self
+    }
+
+    /// Append arbitrary bytes.
+    pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
+        self.image.extend_from_slice(bytes);
+        self
     }
 
     /// Append a directory entry node.
@@ -188,7 +225,7 @@ impl ImageBuilder {
         let totlen = pad4(size_of::<RawDirent>() + name.len());
         let mut node = RawDirent::new_zeroed();
 
-        node.magic = self.u16(JFFS2_MAGIC);
+        node.magic = self.u16(self.magic);
         node.nodetype = self.u16(NODETYPE_DIRENT);
         node.totlen = self.u32(u32::try_from(totlen).expect("node is small"));
         node.pino = self.u32(pino);
@@ -218,7 +255,7 @@ impl ImageBuilder {
         let totlen = pad4(size_of::<RawInode>() + spec.payload.len());
         let mut node = RawInode::new_zeroed();
 
-        node.magic = self.u16(JFFS2_MAGIC);
+        node.magic = self.u16(self.magic);
         node.nodetype = self.u16(NODETYPE_INODE);
         node.totlen = self.u32(u32::try_from(totlen).expect("node is small"));
         node.ino = self.u32(spec.ino);
@@ -236,7 +273,7 @@ impl ImageBuilder {
         let hdr_crc = mtd_crc(&node.as_bytes()[..crc_len]);
         node.hdr_crc = self.u32(hdr_crc);
 
-        let crc_len = offset_of!(RawInode, node_crc);
+        let crc_len = offset_of!(RawInode, data_crc);
         let node_crc = mtd_crc(&node.as_bytes()[..crc_len]);
         node.node_crc = self.u32(node_crc);
 

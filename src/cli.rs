@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use clap::{ArgAction, Parser, ValueEnum};
 use env_logger::Env;
 
+use crate::error::Error;
 use crate::extract::{ExtractOptions, NamePolicy, extract};
 use crate::fs::build_tree;
 use crate::image::Image;
@@ -114,7 +115,7 @@ pub struct Cli {
     pub preserve_owner: bool,
 
     /// Maximum output or in-memory reconstruction size, in bytes. Zero means no limit.
-    #[arg(long = "max-file-size", value_name = "BYTES", default_value_t = u64::from(u32::MAX))]
+    #[arg(long = "max-file-size", value_name = "BYTES", default_value_t = 1 << 30)]
     pub max_file_size: u64,
 
     /// How to handle names that are invalid on this platform.
@@ -130,8 +131,14 @@ pub fn main() -> ExitCode {
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err:#}");
-            ExitCode::FAILURE
+            if let Some(Error::DestinationExists(_)) = err.downcast_ref::<Error>() {
+                println!("Destination path already exists!");
+            } else {
+                eprintln!("error: {err:#}");
+            }
+
+            let code = err.downcast_ref::<Error>().map_or(1, Error::exit_code);
+            ExitCode::from(code)
         }
     }
 }
@@ -155,7 +162,7 @@ pub fn run(cli: &Cli) -> Result<()> {
     let index = scan(&image, endian).context("failed to scan image")?;
 
     if !cli.quiet {
-        println!("endianness: {}", endian.name());
+        println!("endianness: {}", endian.symbol());
         println!("Jffs2_raw_dirent count: {}", index.stats.dirents);
         println!("Jffs2_raw_inode count: {}", index.stats.inodes);
     }
@@ -202,7 +209,7 @@ pub fn run(cli: &Cli) -> Result<()> {
         println!(
             "dumping fs to {} (endianness: {})",
             report.destination.display(),
-            endian.name()
+            endian.symbol()
         );
         println!(
             "extracted {} entries, skipped {}, warnings {}",

@@ -1,5 +1,6 @@
 //! Directory entry nodes.
 
+use std::mem::offset_of;
 use std::ops::Range;
 
 use zerocopy::FromBytes;
@@ -80,7 +81,7 @@ impl Dirent {
             ino: raw.ino.get(endian),
             mctime: raw.mctime.get(endian),
             dirent_type: raw.dirent_type,
-            node_crc_ok: mtd_crc(&bytes[..32]) == node_crc,
+            node_crc_ok: mtd_crc(&bytes[..offset_of!(RawDirent, node_crc)]) == node_crc,
             name_crc_ok: mtd_crc(&name) == name_crc,
             name_crc,
             name,
