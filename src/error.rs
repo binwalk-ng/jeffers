@@ -31,6 +31,15 @@ pub enum Error {
         reason: String,
     },
 
+    /// A CRC check failed.
+    #[error("CRC mismatch at offset {offset:#x}: {reason}")]
+    CrcMismatch {
+        /// Offset of the node in the image.
+        offset: u64,
+        /// Human-readable reason.
+        reason: String,
+    },
+
     /// A compressed payload could not be decoded.
     #[error("decompression failed: {0}")]
     Decompression(String),

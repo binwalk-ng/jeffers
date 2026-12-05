@@ -1,5 +1,6 @@
 //! Inode data reconstruction.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 
@@ -43,14 +44,15 @@ pub fn read_inode_data(
     options: &ExtractOptions,
 ) -> Result<Vec<u8>> {
     check_size(size, options)?;
+    let stale = stale_extents(nodes, size);
     let size = usize::try_from(size).map_err(|_| Error::AllocationFailed { size })?;
     let mut out = Vec::new();
     out.try_reserve_exact(size)
         .map_err(|_| Error::AllocationFailed { size: size as u64 })?;
     out.resize(size, 0);
 
-    for node in nodes {
-        if node.dsize == 0 {
+    for (index, node) in nodes.iter().enumerate() {
+        if node.dsize == 0 || stale[index] {
             continue;
         }
         let start = node.offset as usize;
@@ -84,10 +86,11 @@ pub fn write_inode_to_file(
     options: &ExtractOptions,
 ) -> Result<()> {
     check_size(size, options)?;
+    let stale = stale_extents(nodes, size);
     file.set_len(size)?;
 
-    for node in nodes {
-        if node.dsize == 0 {
+    for (index, node) in nodes.iter().enumerate() {
+        if node.dsize == 0 || stale[index] {
             continue;
         }
         let start = u64::from(node.offset);
@@ -123,6 +126,88 @@ const fn check_size(size: u64, options: &ExtractOptions) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Mark extents that are completely overwritten by a newer extent.
+///
+/// Stale extents are common after a file is truncated. Skipping them avoids
+/// decompressing and CRC-checking data that cannot contribute to the output.
+fn stale_extents(nodes: &[Inode], size: u64) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dsize > 0).collect();
+    order.sort_by_key(|&i| (nodes[i].version, nodes[i].offset));
+
+    let mut covered = BTreeMap::new();
+    let mut stale = vec![false; nodes.len()];
+
+    // Newest first: an extent is stale only when newer extents already cover
+    // every byte it could write.
+    for &i in order.iter().rev() {
+        let start = u64::from(nodes[i].offset);
+        let end = start.saturating_add(u64::from(nodes[i].dsize)).min(size);
+        if start >= end {
+            stale[i] = true;
+            continue;
+        }
+
+        if interval_covered(&covered, start, end) {
+            stale[i] = true;
+        } else {
+            insert_interval(&mut covered, start, end);
+        }
+    }
+
+    stale
+}
+
+fn interval_covered(intervals: &BTreeMap<u64, u64>, start: u64, end: u64) -> bool {
+    let mut cursor = start;
+    if let Some((_, &covered_end)) = intervals.range(..=start).next_back() {
+        cursor = cursor.max(covered_end);
+    }
+    if cursor >= end {
+        return true;
+    }
+
+    for (&covered_start, &covered_end) in intervals.range(cursor..) {
+        if covered_start > cursor {
+            return false;
+        }
+        cursor = cursor.max(covered_end);
+        if cursor >= end {
+            return true;
+        }
+    }
+    false
+}
+
+fn insert_interval(intervals: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+
+    let mut start = start;
+    let mut end = end;
+
+    if let Some((&previous_start, &previous_end)) = intervals.range(..=start).next_back()
+        && previous_end >= start
+    {
+        start = previous_start;
+        end = end.max(previous_end);
+        intervals.remove(&previous_start);
+    }
+
+    let touching: Vec<u64> = intervals
+        .range(start..)
+        .take_while(|&(&next_start, _)| next_start <= end)
+        .map(|(&next_start, _)| next_start)
+        .collect();
+    for next_start in touching {
+        if let Some(next_end) = intervals.remove(&next_start) {
+            end = end.max(next_end);
+        }
+    }
+
+    intervals.insert(start, end);
 }
 
 /// Decompress an extent, keeping at most `needed` bytes.
@@ -180,7 +265,7 @@ fn verify_data_crc(node: &Inode, data: &[u8], options: &ExtractOptions) -> Resul
     }
 
     if options.strict_crc {
-        return Err(Error::CorruptNode {
+        return Err(Error::CrcMismatch {
             offset: node.data_range.start as u64,
             reason: format!(
                 "inode {} data CRC mismatch (expected {:#010x}, got {actual:#010x})",

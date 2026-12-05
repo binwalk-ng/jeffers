@@ -203,18 +203,30 @@ fn walk(
         tree.stats.entries += 1;
 
         if kind == EntryKind::Directory {
-            visited_dirs.insert(dirent.ino);
             if ancestors.insert(dirent.ino) {
-                walk(
-                    dirent.ino,
-                    path,
-                    children,
-                    index,
-                    tree,
-                    ancestors,
-                    visited_dirs,
-                    depth + 1,
-                );
+                if visited_dirs.insert(dirent.ino) {
+                    walk(
+                        dirent.ino,
+                        path,
+                        children,
+                        index,
+                        tree,
+                        ancestors,
+                        visited_dirs,
+                        depth + 1,
+                    );
+                } else {
+                    // Hard-linked directories are not valid on Unix. Refusing
+                    // to descend into one more than once also prevents a
+                    // crafted image from causing exponential path expansion.
+                    tree.stats.warnings += 1;
+                    warn!(
+                        "directory inode {} is reachable through more than one path; \
+                         not descending again ({:?})",
+                        dirent.ino,
+                        String::from_utf8_lossy(&dirent.name)
+                    );
+                }
                 ancestors.remove(&dirent.ino);
             } else {
                 tree.stats.cycles += 1;

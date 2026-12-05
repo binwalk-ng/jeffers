@@ -348,15 +348,43 @@ fn strict_crc_rejects_corrupt_extents() {
     let lenient = run(&image, &ExtractOptions::default());
     assert_eq!(fs::read(lenient.path("bad")).expect("bad"), b"data");
 
-    let strict = run(
+    let index = scan(&image, detect_endian(&image)).expect("scan succeeds");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let err = extract(
         &image,
+        &index,
+        &temp.path().join("out"),
+        &ExtractOptions {
+            strict_crc: true,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect_err("strict CRC must abort");
+    assert!(matches!(err, jeffers::Error::CrcMismatch { .. }));
+}
+
+#[test]
+fn strict_crc_ignores_fully_overwritten_extents() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"file", DT_REG);
+    builder.inode(
+        &InodeSpec::file(3, b"obsolete")
+            .with_version(1)
+            .with_isize(4)
+            .with_data_crc(0),
+    );
+    builder.inode(&InodeSpec::file(3, b"new!").with_version(2));
+
+    let extraction = run(
+        &builder.finish(),
         &ExtractOptions {
             strict_crc: true,
             ..ExtractOptions::default()
         },
     );
-    assert!(strict.report.skipped >= 1);
-    assert!(!strict.path("bad").exists());
+
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(fs::read(extraction.path("file")).expect("file"), b"new!");
 }
 
 #[cfg(unix)]
@@ -376,4 +404,85 @@ fn extracts_symlinks() {
         fs::read(extraction.path("link")).expect("read through link"),
         b"hello world"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn extracts_legacy_symlink_with_zero_isize() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_file(1, b"hello.txt", 3, b"hello world");
+    builder.dirent(1, 1, 4, b"link", common::DT_LNK);
+    builder.inode(&InodeSpec::symlink(4, b"hello.txt").with_isize(0));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(
+        fs::read_link(extraction.path("link")).expect("link"),
+        std::path::Path::new("hello.txt")
+    );
+}
+
+#[test]
+fn hardlinked_directories_do_not_expand_exponentially() {
+    const DEPTH: u32 = 20;
+
+    let mut builder = base_image(Endianness::Little);
+    // The root contains two names for the same directory inode, and each
+    // directory below it does the same. Without visited-inode tracking this
+    // would produce 2^DEPTH entries.
+    builder.dirent(1, 1, 2, b"a", common::DT_DIR);
+    builder.dirent(1, 2, 2, b"b", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(2));
+
+    let mut current = 2;
+    for _ in 0..DEPTH {
+        let next = current + 1;
+        builder.dirent(current, 1, next, b"x", common::DT_DIR);
+        builder.dirent(current, 2, next, b"y", common::DT_DIR);
+        builder.inode(&InodeSpec::dir(next));
+        current = next;
+    }
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(
+        extraction.report.tree.entries < 2 * DEPTH as usize + 16,
+        "unexpected entry count: {}",
+        extraction.report.tree.entries
+    );
+    assert!(extraction.report.tree.warnings > 0);
+}
+
+#[test]
+fn scans_reference_images_with_mtd_crc() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+
+    let device = fs::read(dir.join("device.jffs2")).expect("device fixture");
+    let index = scan(&device, detect_endian(&device)).expect("device fixture scans");
+    let inode = index
+        .inodes_for(3)
+        .and_then(|nodes| nodes.iter().find(|node| node.dsize > 0))
+        .expect("device payload inode");
+    assert_eq!(inode.isize, 0, "device payload is stored in dsize");
+    assert_eq!(inode.dsize, 2);
+    assert!(
+        jeffers::node::decode_device(&device[inode.data_range.clone()], index.endian).is_some(),
+        "device payload did not decode"
+    );
+
+    #[cfg(unix)]
+    {
+        let symlink = fs::read(dir.join("symlink.jffs2")).expect("symlink fixture");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let index = scan(&symlink, detect_endian(&symlink)).expect("symlink fixture scans");
+        let dest = temp.path().join("out");
+        let report = extract(&symlink, &index, &dest, &ExtractOptions::default())
+            .expect("symlink fixture extracts");
+        assert_eq!(report.skipped, 0);
+        assert_eq!(
+            fs::read_link(dest.join("link")).expect("link"),
+            std::path::Path::new("target")
+        );
+    }
 }

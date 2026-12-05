@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::extract::{ExtractOptions, NamePolicy, extract};
 use crate::fs::build_tree;
 use crate::image::Image;
-use crate::scan::{detect_endian, scan};
+use crate::scan::{ScanOptions, detect_endian, scan_with_options};
 use crate::structures::Endianness;
 
 /// JFFS2 byte-order selection.
@@ -86,11 +86,11 @@ pub struct Cli {
     #[arg(long = "endian", value_enum, default_value_t = EndianChoice::Auto)]
     pub endian: EndianChoice,
 
-    /// Treat CRC mismatches as fatal.
+    /// Treat node and payload CRC mismatches as fatal.
     #[arg(long = "strict-crc")]
     pub strict_crc: bool,
 
-    /// Skip non-header CRC verification.
+    /// Skip node and payload CRC checks. Header CRCs are still verified.
     #[arg(long = "ignore-crc")]
     pub ignore_crc: bool,
 
@@ -173,7 +173,15 @@ pub fn run(cli: &Cli) -> Result<()> {
         EndianChoice::Big => Endianness::Big,
     };
 
-    let index = scan(&image, endian).context("failed to scan image")?;
+    let index = scan_with_options(
+        &image,
+        endian,
+        ScanOptions {
+            strict_crc: cli.strict_crc,
+            ignore_crc: cli.ignore_crc,
+        },
+    )
+    .context("failed to scan image")?;
 
     if !cli.quiet {
         println!("endianness: {}", endian.symbol());

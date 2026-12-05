@@ -43,9 +43,15 @@ pub fn decompress_no_size(data: &[u8], dsize: usize) -> Result<Vec<u8>> {
 }
 
 fn decode(stream: &[u8]) -> Result<Vec<u8>> {
+    const MAX_LZMA_MEMORY: usize = 64 << 20;
+
     let mut input = Cursor::new(stream);
     let mut output = Vec::new();
-    lzma_rs::lzma_decompress(&mut input, &mut output)
+    let options = lzma_rs::decompress::Options {
+        memlimit: Some(MAX_LZMA_MEMORY),
+        ..Default::default()
+    };
+    lzma_rs::lzma_decompress_with_options(&mut input, &mut output, &options)
         .map_err(|err| Error::Decompression(format!("lzma: {err}")))?;
     Ok(output)
 }

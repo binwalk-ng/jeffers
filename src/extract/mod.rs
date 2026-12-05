@@ -10,7 +10,6 @@ use log::{debug, warn};
 use crate::error::{Error, Result};
 use crate::fs::inode::{InodeView, read_inode_data, write_inode_to_file};
 use crate::fs::tree::{EntryKind, TreeStats, build_tree};
-use crate::node::decode_device;
 use crate::scan::{NodeIndex, ScanStats};
 
 /// How to handle names that are invalid on the destination platform.
@@ -182,6 +181,9 @@ pub fn extract(
                 report.skipped += 1;
             }
             Err(err) => {
+                if options.strict_crc && matches!(err, Error::CrcMismatch { .. }) {
+                    return Err(err);
+                }
                 warn!("{}: {err}", display_path(&entry.path));
                 report.skipped += 1;
                 report.warnings += 1;
@@ -315,6 +317,22 @@ fn invalid_name(component: &[u8], policy: NamePolicy) -> Result<Option<OsString>
     }
 }
 
+/// Truncate a UTF-8 string to at most `max_bytes` without splitting a
+/// character.
+#[cfg(any(windows, test))]
+fn truncate_name(mut name: String, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name;
+    }
+
+    let mut end = max_bytes;
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    name
+}
+
 #[cfg(windows)]
 fn windows_component(component: &[u8], policy: NamePolicy) -> Result<Option<OsString>> {
     const INVALID: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
@@ -355,7 +373,7 @@ fn windows_component(component: &[u8], policy: NamePolicy) -> Result<Option<OsSt
         if policy == NamePolicy::Error {
             return Err(Error::UnsafePath(name));
         }
-        name = "_".to_owned();
+        "_".clone_into(&mut name);
     } else if trimmed.len() != name.len() {
         if policy == NamePolicy::Error {
             return Err(Error::UnsafePath(name));
@@ -387,7 +405,7 @@ fn windows_component(component: &[u8], policy: NamePolicy) -> Result<Option<OsSt
             return Ok(None);
         }
         warn!("truncated overlong Windows name {name:?}");
-        name.truncate(255);
+        name = truncate_name(name, 255);
     }
 
     Ok(Some(OsString::from(name)))
@@ -493,6 +511,23 @@ fn extract_file(
     Ok(())
 }
 
+/// Effective payload length for a symlink or device node.
+///
+/// Device nodes store their payload in `dsize`; their `isize` is zero. Old
+/// symlink images can also leave `isize` at zero, in which case the extent's
+/// `dsize` is the only length information available.
+fn special_payload_size(view: &InodeView<'_>, prefer_isize: bool) -> u64 {
+    if prefer_isize && view.latest.isize != 0 {
+        return u64::from(view.latest.isize);
+    }
+
+    view.nodes
+        .iter()
+        .filter(|node| node.dsize > 0)
+        .max_by_key(|node| (node.version, node.offset))
+        .map_or(0, |node| u64::from(node.dsize))
+}
+
 fn extract_symlink(
     target: &Path,
     image: &[u8],
@@ -501,7 +536,7 @@ fn extract_symlink(
 ) -> Result<()> {
     const MAX_SYMLINK_TARGET: u64 = 4096;
 
-    let size = u64::from(view.latest.isize);
+    let size = special_payload_size(view, true);
     if size > MAX_SYMLINK_TARGET {
         return Err(Error::LimitExceeded {
             value: size,
@@ -562,7 +597,17 @@ fn create_symlink(_link_target: &OsString, _target: &Path) -> Result<()> {
     Err(Error::UnsupportedPlatform("symlinks".into()))
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "vita",
+        target_os = "wasi",
+        target_os = "redox",
+    ))
+))]
 fn extract_device(
     target: &Path,
     image: &[u8],
@@ -573,9 +618,11 @@ fn extract_device(
 ) -> Result<()> {
     use rustix::fs::{CWD, FileType, Mode, makedev, mknodat};
 
+    use crate::node::decode_device;
+
     const MAX_DEVICE_PAYLOAD: u64 = 8;
 
-    let size = u64::from(view.latest.isize);
+    let size = special_payload_size(view, false);
     if size > MAX_DEVICE_PAYLOAD {
         return Err(Error::LimitExceeded {
             value: size,
@@ -603,7 +650,8 @@ fn extract_device(
             )));
         }
     };
-    let mode = Mode::from_bits_truncate(view.latest.mode & 0o7777);
+    let mode_bits = u16::try_from(view.latest.mode & 0o7777).unwrap_or(0);
+    let mode = Mode::from_bits_truncate(mode_bits.into());
     mknodat(
         CWD,
         target,
@@ -628,7 +676,17 @@ fn extract_device(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "vita",
+        target_os = "wasi",
+        target_os = "redox",
+    ))
+)))]
 fn extract_device(
     _target: &Path,
     _image: &[u8],
@@ -711,4 +769,68 @@ fn display_path(components: &[Vec<u8>]) -> String {
         .map(|component| String::from_utf8_lossy(component))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::Inode;
+
+    fn inode(version: u32, isize: u32, dsize: u32) -> Inode {
+        Inode {
+            ino: 1,
+            version,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            isize,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+            offset: 0,
+            csize: dsize,
+            dsize,
+            compr: 0,
+            usercompr: 0,
+            flags: 0,
+            data_crc: 0,
+            node_crc_ok: true,
+            data_range: 0..0,
+        }
+    }
+
+    #[test]
+    fn device_payload_size_uses_dsize() {
+        let nodes = [inode(1, 0, 2)];
+        let view = InodeView::new(&nodes).expect("view");
+        assert_eq!(special_payload_size(&view, false), 2);
+    }
+
+    #[test]
+    fn symlink_payload_size_falls_back_to_dsize() {
+        let nodes = [inode(1, 0, 6)];
+        let view = InodeView::new(&nodes).expect("view");
+        assert_eq!(special_payload_size(&view, true), 6);
+    }
+
+    #[test]
+    fn symlink_payload_size_prefers_nonzero_isize() {
+        let nodes = [inode(1, 6, 6)];
+        let view = InodeView::new(&nodes).expect("view");
+        assert_eq!(special_payload_size(&view, true), 6);
+    }
+
+    #[test]
+    fn special_payload_size_uses_newest_data_extent() {
+        let nodes = [inode(1, 0, 2), inode(2, 0, 4)];
+        let view = InodeView::new(&nodes).expect("view");
+        assert_eq!(special_payload_size(&view, false), 4);
+    }
+
+    #[test]
+    fn truncate_name_does_not_split_utf8() {
+        let mut name = "a".repeat(200);
+        name.push('é'); // Two bytes, occupying 200..202.
+        assert_eq!(truncate_name(name, 201), "a".repeat(200));
+    }
 }

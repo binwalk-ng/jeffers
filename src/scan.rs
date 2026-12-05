@@ -44,6 +44,15 @@ pub struct ScanStats {
     pub old_magic: usize,
 }
 
+/// Options controlling node scanning.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanOptions {
+    /// Treat CRC mismatches as fatal.
+    pub strict_crc: bool,
+    /// Skip non-header CRC verification.
+    pub ignore_crc: bool,
+}
+
 /// Index of the nodes found in an image.
 #[derive(Debug)]
 pub struct NodeIndex {
@@ -106,8 +115,22 @@ pub fn detect_endian(image: &[u8]) -> Endianness {
 /// # Errors
 ///
 /// Returns an error if no valid JFFS2 node could be found in the image.
-#[allow(clippy::too_many_lines)]
 pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
+    scan_with_options(image, endian, ScanOptions::default())
+}
+
+/// Scan an image with explicit CRC handling options.
+///
+/// # Errors
+///
+/// Returns an error if no valid JFFS2 node could be found. When
+/// [`ScanOptions::strict_crc`] is set, a CRC mismatch also aborts the scan.
+#[allow(clippy::too_many_lines)]
+pub fn scan_with_options(
+    image: &[u8],
+    endian: Endianness,
+    options: ScanOptions,
+) -> Result<NodeIndex> {
     let mut stats = ScanStats::default();
     let mut dirents = Vec::new();
     let mut inodes: BTreeMap<u32, Vec<Inode>> = BTreeMap::new();
@@ -150,6 +173,12 @@ pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
 
         if !header.hdr_crc_ok(header_bytes) {
             stats.header_crc_failures += 1;
+            if options.strict_crc && !options.ignore_crc {
+                return Err(Error::CrcMismatch {
+                    offset: offset as u64,
+                    reason: "node header CRC mismatch".into(),
+                });
+            }
             debug!("0x{offset:08X}: header CRC mismatch");
             pos = offset + 1;
             continue;
@@ -183,13 +212,27 @@ pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
         match NodeType::from_raw(header.nodetype) {
             NodeType::Dirent => match Dirent::parse(node, offset as u64, endian) {
                 Ok(dirent) => {
-                    if !dirent.node_crc_ok {
-                        stats.crc_warnings += 1;
-                        warn!("0x{offset:08X}: dirent node CRC mismatch");
-                    }
-                    if !dirent.name_crc_ok {
-                        stats.crc_warnings += 1;
-                        warn!("0x{offset:08X}: dirent name CRC mismatch");
+                    if !options.ignore_crc {
+                        if !dirent.node_crc_ok {
+                            if options.strict_crc {
+                                return Err(Error::CrcMismatch {
+                                    offset: offset as u64,
+                                    reason: "dirent node CRC mismatch".into(),
+                                });
+                            }
+                            stats.crc_warnings += 1;
+                            warn!("0x{offset:08X}: dirent node CRC mismatch");
+                        }
+                        if !dirent.name_crc_ok {
+                            if options.strict_crc {
+                                return Err(Error::CrcMismatch {
+                                    offset: offset as u64,
+                                    reason: "dirent name CRC mismatch".into(),
+                                });
+                            }
+                            stats.crc_warnings += 1;
+                            warn!("0x{offset:08X}: dirent name CRC mismatch");
+                        }
                     }
                     stats.dirents += 1;
                     stats.nodes += 1;
@@ -202,7 +245,13 @@ pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
             },
             NodeType::Inode => match Inode::parse(node, offset as u64, endian) {
                 Ok(inode) => {
-                    if !inode.node_crc_ok {
+                    if !options.ignore_crc && !inode.node_crc_ok {
+                        if options.strict_crc {
+                            return Err(Error::CrcMismatch {
+                                offset: offset as u64,
+                                reason: "inode node CRC mismatch".into(),
+                            });
+                        }
                         stats.crc_warnings += 1;
                         warn!("0x{offset:08X}: inode node CRC mismatch");
                     }
