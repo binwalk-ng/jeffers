@@ -44,6 +44,9 @@ pub struct ExtractOptions {
     /// Maximum size of an in-memory reconstruction or output file. Zero means
     /// no limit.
     pub max_file_size: u64,
+    /// Maximum decompressed size of a single inode extent. This bounds memory
+    /// use independently of the reconstructed file size. Zero means no limit.
+    pub max_extent_size: u64,
     /// Behaviour for names that cannot be represented on the host.
     pub name_policy: NamePolicy,
 }
@@ -57,7 +60,8 @@ impl Default for ExtractOptions {
             preserve_mode: true,
             preserve_times: true,
             preserve_owner: false,
-            max_file_size: 1 << 30,
+            max_file_size: 1u64 << 30,
+            max_extent_size: 64u64 << 20,
             name_policy: NamePolicy::default(),
         }
     }

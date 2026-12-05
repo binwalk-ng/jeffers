@@ -217,13 +217,30 @@ fn caps_extent_size_independently_of_file_size() {
     let extraction = run(
         &builder.finish(),
         &ExtractOptions {
-            max_file_size: 1024,
+            max_extent_size: 1024,
             ..ExtractOptions::default()
         },
     );
 
     assert!(extraction.report.skipped >= 1);
     assert!(!extraction.path("huge").exists());
+}
+
+#[test]
+fn truncates_large_zero_extent_to_the_file_size() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"truncated", DT_REG);
+    // A 1 MiB zero extent left over from before a truncation to one byte.
+    // Default limits must accept this without materialising the whole extent.
+    builder.inode(&InodeSpec::zeros(3, 1 << 20).with_isize(1));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(
+        fs::read(extraction.path("truncated")).expect("truncated"),
+        [0]
+    );
 }
 
 #[test]

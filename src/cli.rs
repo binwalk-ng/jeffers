@@ -115,8 +115,12 @@ pub struct Cli {
     pub preserve_owner: bool,
 
     /// Maximum output or in-memory reconstruction size, in bytes. Zero means no limit.
-    #[arg(long = "max-file-size", value_name = "BYTES", default_value_t = 1 << 30)]
+    #[arg(long = "max-file-size", value_name = "BYTES", default_value_t = 1u64 << 30)]
     pub max_file_size: u64,
+
+    /// Maximum decompressed size of a single inode extent, in bytes. Zero means no limit.
+    #[arg(long = "max-extent-size", value_name = "BYTES", default_value_t = 64u64 << 20)]
+    pub max_extent_size: u64,
 
     /// How to handle names that are invalid on this platform.
     #[arg(long = "name-policy", value_enum, default_value_t = NamePolicyChoice::Sanitize)]
@@ -137,9 +141,19 @@ pub fn main() -> ExitCode {
                 eprintln!("error: {err:#}");
             }
 
-            let code = err.downcast_ref::<Error>().map_or(1, Error::exit_code);
-            ExitCode::from(code)
+            ExitCode::from(exit_code(&err))
         }
+    }
+}
+
+/// Map an error to a process exit code compatible with Jefferson.
+///
+/// Jefferson exits with `-1` (255) when the destination already exists or the
+/// image is empty, and with `1` for other failures.
+fn exit_code(err: &anyhow::Error) -> u8 {
+    match err.downcast_ref::<Error>() {
+        Some(Error::DestinationExists(_) | Error::EmptyImage) => 255,
+        _ => 1,
     }
 }
 
@@ -200,6 +214,7 @@ pub fn run(cli: &Cli) -> Result<()> {
         preserve_times: !cli.no_preserve_times,
         preserve_owner: cli.preserve_owner,
         max_file_size: cli.max_file_size,
+        max_extent_size: cli.max_extent_size,
         name_policy: cli.name_policy.into(),
     };
 

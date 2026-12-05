@@ -44,9 +44,15 @@ The CLI is intentionally compatible with Jefferson:
     --endian <MODE>       auto, little, or big
     --strict-crc          fail on CRC mismatches
     --ignore-crc          skip non-header CRC checks
+    --max-file-size <N>   max reconstructed file size [default: 1 GiB]
+    --max-extent-size <N> max decompressed size of one inode extent [default: 64 MiB]
     --list                list entries without extracting
     --dry-run             scan and report without writing files
 ```
+
+`--max-file-size` bounds reconstructed files and in-memory buffers, while
+`--max-extent-size` bounds per-node decompression independently of the file
+size. Both accept `0` to disable the limit.
 
 ## Platform support
 

@@ -91,6 +91,49 @@ fn dry_run_does_not_write_files() {
 }
 
 #[test]
+fn prints_jefferson_endianness_symbols() {
+    let temp = tempdir().expect("temp dir");
+
+    for (index, (endian, symbol)) in [(Endianness::Little, "<"), (Endianness::Big, ">")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut builder = ImageBuilder::new(endian);
+        builder.inode(&InodeSpec::dir(1));
+        builder.add_file(1, b"file", 3, b"data");
+
+        let image = temp.path().join(format!("image-{index}.jffs2"));
+        fs::write(&image, builder.finish()).expect("write image");
+
+        Command::cargo_bin("jeffers")
+            .expect("binary")
+            .arg("--dry-run")
+            .arg("-d")
+            .arg(temp.path().join("out"))
+            .arg(&image)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("endianness: {symbol}")));
+    }
+}
+
+#[test]
+fn empty_image_exits_255() {
+    let temp = tempdir().expect("temp dir");
+    let image = temp.path().join("empty.jffs2");
+    fs::write(&image, b"").expect("write empty image");
+
+    Command::cargo_bin("jeffers")
+        .expect("binary")
+        .arg("-d")
+        .arg(temp.path().join("out"))
+        .arg(&image)
+        .assert()
+        .code(255)
+        .stderr(predicate::str::contains("image is empty"));
+}
+
+#[test]
 fn existing_destination_requires_force() {
     let temp = tempdir().expect("temp dir");
     let image = write_image(temp.path());

@@ -70,17 +70,3 @@ pub enum Error {
         size: u64,
     },
 }
-
-impl Error {
-    /// Process exit code compatible with Jefferson.
-    ///
-    /// Jefferson exits with `-1` (255) when the destination already exists or
-    /// the image is empty, and with `1` for other failures.
-    #[must_use]
-    pub const fn exit_code(&self) -> u8 {
-        match self {
-            Self::DestinationExists(_) | Self::EmptyImage => 255,
-            _ => 1,
-        }
-    }
-}
