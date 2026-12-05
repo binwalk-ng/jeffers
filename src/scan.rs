@@ -1,0 +1,310 @@
+//! JFFS2 image scanning.
+
+use std::collections::BTreeMap;
+
+use log::{debug, warn};
+use memchr::memmem::Finder;
+
+use crate::error::{Error, Result};
+use crate::node::{
+    Dirent, Inode, JFFS2_MAGIC, JFFS2_OLD_MAGIC, NODE_HEADER_SIZE, NodeHeader, NodeType,
+};
+use crate::structures::Endianness;
+use crate::structures::dyn_endian::U16;
+use zerocopy::FromBytes;
+
+/// Statistics collected while scanning an image.
+#[derive(Debug, Default, Clone)]
+pub struct ScanStats {
+    /// Successfully recognised nodes.
+    pub nodes: usize,
+    /// Dirent nodes.
+    pub dirents: usize,
+    /// Inode nodes.
+    pub inodes: usize,
+    /// Cleanmarker nodes.
+    pub cleanmarkers: usize,
+    /// Padding nodes.
+    pub padding: usize,
+    /// Summary nodes.
+    pub summaries: usize,
+    /// Extended attribute nodes.
+    pub xattrs: usize,
+    /// Extended attribute reference nodes.
+    pub xrefs: usize,
+    /// Unknown node types.
+    pub unknown: usize,
+    /// Headers whose CRC did not match.
+    pub header_crc_failures: usize,
+    /// Nodes that were structurally invalid.
+    pub malformed: usize,
+    /// Nodes with non-fatal CRC mismatches.
+    pub crc_warnings: usize,
+    /// Nodes using the old JFFS2 magic value.
+    pub old_magic: usize,
+}
+
+/// Index of the nodes found in an image.
+#[derive(Debug)]
+pub struct NodeIndex {
+    /// Detected byte order.
+    pub endian: Endianness,
+    /// Directory entries in image order.
+    pub dirents: Vec<Dirent>,
+    /// Inodes grouped by inode number, sorted by version.
+    pub inodes: BTreeMap<u32, Vec<Inode>>,
+    /// Scan statistics.
+    pub stats: ScanStats,
+}
+
+impl NodeIndex {
+    /// All inode versions for `ino`, oldest first.
+    #[must_use]
+    pub fn inodes_for(&self, ino: u32) -> Option<&[Inode]> {
+        self.inodes.get(&ino).map(Vec::as_slice)
+    }
+
+    /// The newest inode version for `ino`.
+    #[must_use]
+    pub fn latest_inode(&self, ino: u32) -> Option<&Inode> {
+        self.inodes
+            .get(&ino)
+            .and_then(|nodes| nodes.iter().max_by_key(|node| node.version))
+    }
+}
+
+/// Detect the byte order of an image.
+///
+/// The first two bytes are checked first. If they are not a magic value, both
+/// byte orders are probed and the one with more valid node headers wins.
+#[must_use]
+pub fn detect_endian(image: &[u8]) -> Endianness {
+    if let Ok((raw, _)) = U16::ref_from_prefix(image) {
+        let little = raw.get(Endianness::Little);
+        if little == JFFS2_MAGIC || little == JFFS2_OLD_MAGIC {
+            return Endianness::Little;
+        }
+        let big = raw.get(Endianness::Big);
+        if big == JFFS2_MAGIC || big == JFFS2_OLD_MAGIC {
+            return Endianness::Big;
+        }
+    }
+
+    let probe_len = image.len().min(1 << 20);
+    let probe = &image[..probe_len];
+    let little = count_valid_headers(probe, Endianness::Little);
+    let big = count_valid_headers(probe, Endianness::Big);
+    if big > little {
+        Endianness::Big
+    } else {
+        Endianness::Little
+    }
+}
+
+/// Scan an image and collect its nodes.
+///
+/// # Errors
+///
+/// Returns an error if no valid JFFS2 node could be found in the image.
+#[allow(clippy::too_many_lines)]
+pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
+    let mut stats = ScanStats::default();
+    let mut dirents = Vec::new();
+    let mut inodes: BTreeMap<u32, Vec<Inode>> = BTreeMap::new();
+
+    let new_magic = match endian {
+        Endianness::Little => [0x85, 0x19],
+        Endianness::Big => [0x19, 0x85],
+    };
+    let old_magic = match endian {
+        Endianness::Little => [0x84, 0x19],
+        Endianness::Big => [0x19, 0x84],
+    };
+    let new_finder = Finder::new(&new_magic);
+    let old_finder = Finder::new(&old_magic);
+
+    let mut pos = 0usize;
+    while pos < image.len() {
+        let next_new = new_finder.find(&image[pos..]).map(|found| pos + found);
+        let next_old = old_finder.find(&image[pos..]).map(|found| pos + found);
+        let offset = match (next_new, next_old) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+
+        if offset + NODE_HEADER_SIZE > image.len() {
+            break;
+        }
+
+        let header_bytes = &image[offset..offset + NODE_HEADER_SIZE];
+        let Some(header) = NodeHeader::parse(header_bytes, endian) else {
+            pos = offset + 1;
+            continue;
+        };
+
+        if !header.magic_ok() {
+            pos = offset + 1;
+            continue;
+        }
+
+        if !header.hdr_crc_ok(header_bytes) {
+            stats.header_crc_failures += 1;
+            debug!("0x{offset:08X}: header CRC mismatch");
+            pos = offset + 1;
+            continue;
+        }
+
+        if header.magic == JFFS2_OLD_MAGIC {
+            stats.old_magic += 1;
+        }
+
+        let totlen = header.totlen as usize;
+        if totlen < NODE_HEADER_SIZE {
+            stats.malformed += 1;
+            debug!("0x{offset:08X}: total length {totlen} is too small");
+            pos = offset + 1;
+            continue;
+        }
+
+        let Some(end) = offset.checked_add(totlen) else {
+            stats.malformed += 1;
+            pos = offset + 1;
+            continue;
+        };
+        if end > image.len() {
+            stats.malformed += 1;
+            debug!("0x{offset:08X}: node extends past end of image");
+            pos = offset + 1;
+            continue;
+        }
+
+        let node = &image[offset..end];
+        match NodeType::from_raw(header.nodetype) {
+            NodeType::Dirent => match Dirent::parse(node, offset as u64, endian) {
+                Ok(dirent) => {
+                    if !dirent.node_crc_ok {
+                        stats.crc_warnings += 1;
+                        warn!("0x{offset:08X}: dirent node CRC mismatch");
+                    }
+                    if !dirent.name_crc_ok {
+                        stats.crc_warnings += 1;
+                        warn!("0x{offset:08X}: dirent name CRC mismatch");
+                    }
+                    stats.dirents += 1;
+                    stats.nodes += 1;
+                    dirents.push(dirent);
+                }
+                Err(err) => {
+                    stats.malformed += 1;
+                    warn!("0x{offset:08X}: skipping malformed dirent: {err}");
+                }
+            },
+            NodeType::Inode => match Inode::parse(node, offset as u64, endian) {
+                Ok(inode) => {
+                    if !inode.node_crc_ok {
+                        stats.crc_warnings += 1;
+                        warn!("0x{offset:08X}: inode node CRC mismatch");
+                    }
+                    stats.inodes += 1;
+                    stats.nodes += 1;
+                    inodes.entry(inode.ino).or_default().push(inode);
+                }
+                Err(err) => {
+                    stats.malformed += 1;
+                    warn!("0x{offset:08X}: skipping malformed inode: {err}");
+                }
+            },
+            NodeType::Cleanmarker => {
+                stats.cleanmarkers += 1;
+                stats.nodes += 1;
+            }
+            NodeType::Padding => {
+                stats.padding += 1;
+                stats.nodes += 1;
+            }
+            NodeType::Summary => {
+                stats.summaries += 1;
+                stats.nodes += 1;
+            }
+            NodeType::Xattr => {
+                stats.xattrs += 1;
+                stats.nodes += 1;
+            }
+            NodeType::Xref => {
+                stats.xrefs += 1;
+                stats.nodes += 1;
+            }
+            NodeType::Unknown(nodetype) => {
+                stats.unknown += 1;
+                stats.nodes += 1;
+                debug!("0x{offset:08X}: unknown node type {nodetype:#06x}");
+            }
+        }
+
+        let padded = totlen.saturating_add(3) & !3;
+        pos = offset + padded.max(1);
+    }
+
+    for versions in inodes.values_mut() {
+        versions.sort_by_key(|inode| (inode.version, inode.offset));
+    }
+
+    if stats.nodes == 0 {
+        return Err(Error::InvalidImage(
+            "no valid JFFS2 nodes were found".into(),
+        ));
+    }
+
+    Ok(NodeIndex {
+        endian,
+        dirents,
+        inodes,
+        stats,
+    })
+}
+
+fn count_valid_headers(image: &[u8], endian: Endianness) -> usize {
+    let new_magic = match endian {
+        Endianness::Little => [0x85, 0x19],
+        Endianness::Big => [0x19, 0x85],
+    };
+    let old_magic = match endian {
+        Endianness::Little => [0x84, 0x19],
+        Endianness::Big => [0x19, 0x84],
+    };
+    let new_finder = Finder::new(&new_magic);
+    let old_finder = Finder::new(&old_magic);
+
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < image.len() && count < 128 {
+        let next_new = new_finder.find(&image[pos..]).map(|found| pos + found);
+        let next_old = old_finder.find(&image[pos..]).map(|found| pos + found);
+        let offset = match (next_new, next_old) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+
+        if offset + NODE_HEADER_SIZE > image.len() {
+            break;
+        }
+        let bytes = &image[offset..offset + NODE_HEADER_SIZE];
+        let Some(header) = NodeHeader::parse(bytes, endian) else {
+            pos = offset + 1;
+            continue;
+        };
+        if header.magic_ok()
+            && header.hdr_crc_ok(bytes)
+            && header.totlen as usize >= NODE_HEADER_SIZE
+        {
+            count += 1;
+            let padded = (header.totlen as usize).saturating_add(3) & !3;
+            pos = offset + padded.max(1);
+        } else {
+            pos = offset + 1;
+        }
+    }
+    count
+}
