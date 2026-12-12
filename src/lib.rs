@@ -20,7 +20,10 @@ pub mod scan;
 pub mod structures;
 
 pub use error::{Error, Result};
-pub use extract::{ExtractOptions, ExtractReport, MetadataOptions, NamePolicy, extract};
+pub use extract::{
+    ExtractOptions, ExtractReport, MAX_DEVICE_PAYLOAD, MAX_SYMLINK_TARGET, MetadataOptions,
+    NamePolicy, extract,
+};
 pub use image::Image;
 pub use scan::{
     CrcPolicy, NodeIndex, ScanOptions, ScanStats, detect_endian, scan, scan_with_options,

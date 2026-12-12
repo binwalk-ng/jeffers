@@ -6,7 +6,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use log::{debug, warn};
+use log::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::fs::inode::{InodeView, read_inode_data, write_inode_to_file};
@@ -71,6 +71,12 @@ pub struct ExtractOptions {
 pub const DEFAULT_MAX_FILE_SIZE: NonZeroU64 = NonZeroU64::new(1u64 << 30).unwrap();
 /// Default maximum decompressed size of a single inode extent.
 pub const DEFAULT_MAX_EXTENT_SIZE: NonZeroU64 = NonZeroU64::new(64u64 << 20).unwrap();
+
+/// Maximum symlink target length accepted during extraction, in bytes.
+pub const MAX_SYMLINK_TARGET: u64 = 4096;
+/// Maximum device-node payload accepted during extraction, in bytes. Device
+/// payloads are 2 bytes (old format) or 4 bytes (new format).
+pub const MAX_DEVICE_PAYLOAD: u64 = 4;
 
 impl Default for ExtractOptions {
     fn default() -> Self {
@@ -208,7 +214,7 @@ pub fn extract<'a>(
 
         match result {
             Ok(EntryOutcome::Extracted) => {
-                debug!("extracted {}", format_path(&entry.path));
+                info!("extracted {}", format_path(&entry.path));
                 report.extracted += 1;
             }
             Ok(EntryOutcome::Ignored) => {
@@ -230,7 +236,7 @@ pub fn extract<'a>(
     // Apply directory metadata after all children have been created. This keeps
     // read-only directories from blocking extraction.
     for dir in dirs.into_iter().rev() {
-        if let Err(err) = apply_metadata(
+        if apply_metadata(
             &dir.target,
             dir.mode,
             dir.uid,
@@ -238,11 +244,9 @@ pub fn extract<'a>(
             dir.atime,
             dir.mtime,
             options,
-        ) {
-            warn!(
-                "failed to apply metadata to {}: {err}",
-                dir.target.display()
-            );
+        )
+        .is_err()
+        {
             report.warnings += 1;
         }
     }
@@ -544,7 +548,7 @@ fn extract_file(
         return Err(err);
     }
 
-    if let Err(err) = apply_metadata(
+    if apply_metadata(
         target,
         view.latest.mode,
         view.latest.uid,
@@ -552,29 +556,13 @@ fn extract_file(
         view.latest.atime,
         view.latest.mtime,
         options,
-    ) {
-        warn!("failed to apply metadata to {}: {err}", target.display());
+    )
+    .is_err()
+    {
         *warnings += 1;
     }
 
     Ok(())
-}
-
-/// Effective payload length for a symlink or device node.
-///
-/// Device nodes store their payload in `dsize`; their `isize` is zero. Old
-/// symlink images can also leave `isize` at zero, in which case the extent's
-/// `dsize` is the only length information available.
-fn special_payload_size(view: &InodeView<'_>, prefer_isize: bool) -> u64 {
-    if prefer_isize && view.latest.isize != 0 {
-        return u64::from(view.latest.isize);
-    }
-
-    view.nodes
-        .iter()
-        .filter(|node| node.dsize > 0)
-        .max_by_key(|node| (node.version, node.image_offset))
-        .map_or(0, |node| u64::from(node.dsize))
 }
 
 fn extract_symlink(
@@ -584,9 +572,7 @@ fn extract_symlink(
     options: &ExtractOptions,
     warnings: &mut usize,
 ) -> Result<()> {
-    const MAX_SYMLINK_TARGET: u64 = 4096;
-
-    let size = special_payload_size(view, true);
+    let size = view.special_payload_size(true);
     if size > MAX_SYMLINK_TARGET {
         return Err(Error::LimitExceeded {
             value: size,
@@ -677,9 +663,7 @@ fn extract_device(
 
     use crate::node::decode_device;
 
-    const MAX_DEVICE_PAYLOAD: u64 = 4;
-
-    let size = special_payload_size(view, false);
+    let size = view.special_payload_size(false);
     if size > MAX_DEVICE_PAYLOAD {
         return Err(Error::LimitExceeded {
             value: size,
@@ -719,7 +703,7 @@ fn extract_device(
     )
     .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
 
-    if let Err(err) = apply_metadata(
+    if apply_metadata(
         target,
         view.latest.mode,
         view.latest.uid,
@@ -727,8 +711,9 @@ fn extract_device(
         view.latest.atime,
         view.latest.mtime,
         options,
-    ) {
-        warn!("failed to apply metadata to {}: {err}", target.display());
+    )
+    .is_err()
+    {
         *warnings += 1;
     }
 
@@ -771,29 +756,37 @@ fn apply_metadata(
     use std::os::unix::fs::PermissionsExt;
 
     // Chown first: it clears setuid/setgid bits, so chmod must come after.
-    // Failures are reported to the caller (which warns and counts them) after
-    // the remaining steps have had their chance.
-    let mut failure: Option<io::Error> = if options.metadata.owner {
-        std::os::unix::fs::chown(path, Some(u32::from(uid)), Some(u32::from(gid))).err()
+    // Every step is attempted; each failure is logged here and the first is
+    // returned so callers can count it.
+    let mut failure: Option<Error> = if options.metadata.owner {
+        match std::os::unix::fs::chown(path, Some(u32::from(uid)), Some(u32::from(gid))) {
+            Ok(()) => None,
+            Err(err) => {
+                warn!("failed to chown {}: {err}", path.display());
+                Some(err.into())
+            }
+        }
     } else {
         None
     };
 
     if options.metadata.mode
         && let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
-        && failure.is_none()
     {
-        failure = Some(err);
+        warn!("failed to set permissions on {}: {err}", path.display());
+        if failure.is_none() {
+            failure = Some(err.into());
+        }
     }
 
-    if let Err(err) = set_times(path, atime, mtime, options)
-        && failure.is_none()
-        && let Error::Io(io_err) = err
-    {
-        failure = Some(io_err);
+    if let Err(err) = set_times(path, atime, mtime, options) {
+        warn!("failed to set times on {}: {err}", path.display());
+        if failure.is_none() {
+            failure = Some(err);
+        }
     }
 
-    failure.map_or(Ok(()), |err| Err(err.into()))
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(not(unix))]
@@ -806,15 +799,33 @@ fn apply_metadata(
     mtime: u32,
     options: &ExtractOptions,
 ) -> Result<()> {
+    let mut failure: Option<Error> = None;
+
     if options.metadata.mode {
-        let metadata = fs::metadata(path)?;
-        let mut permissions = metadata.permissions();
-        permissions.set_readonly(mode & 0o222 == 0);
-        fs::set_permissions(path, permissions)?;
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(mode & 0o222 == 0);
+                if let Err(err) = fs::set_permissions(path, permissions) {
+                    warn!("failed to set permissions on {}: {err}", path.display());
+                    failure = Some(err.into());
+                }
+            }
+            Err(err) => {
+                warn!("failed to read metadata of {}: {err}", path.display());
+                failure = Some(err.into());
+            }
+        }
     }
 
-    set_times(path, atime, mtime, options)?;
-    Ok(())
+    if let Err(err) = set_times(path, atime, mtime, options) {
+        warn!("failed to set times on {}: {err}", path.display());
+        if failure.is_none() {
+            failure = Some(err);
+        }
+    }
+
+    failure.map_or(Ok(()), Err)
 }
 
 fn set_times(path: &Path, atime: u32, mtime: u32, options: &ExtractOptions) -> Result<()> {
@@ -883,28 +894,28 @@ mod tests {
     fn device_payload_size_uses_dsize() {
         let nodes = [inode(1, 0, 2)];
         let view = InodeView::new(&nodes).expect("view");
-        assert_eq!(special_payload_size(&view, false), 2);
+        assert_eq!(view.special_payload_size(false), 2);
     }
 
     #[test]
     fn symlink_payload_size_falls_back_to_dsize() {
         let nodes = [inode(1, 0, 6)];
         let view = InodeView::new(&nodes).expect("view");
-        assert_eq!(special_payload_size(&view, true), 6);
+        assert_eq!(view.special_payload_size(true), 6);
     }
 
     #[test]
     fn symlink_payload_size_prefers_nonzero_isize() {
         let nodes = [inode(1, 6, 6)];
         let view = InodeView::new(&nodes).expect("view");
-        assert_eq!(special_payload_size(&view, true), 6);
+        assert_eq!(view.special_payload_size(true), 6);
     }
 
     #[test]
     fn special_payload_size_uses_newest_data_extent() {
         let nodes = [inode(1, 0, 2), inode(2, 0, 4)];
         let view = InodeView::new(&nodes).expect("view");
-        assert_eq!(special_payload_size(&view, false), 4);
+        assert_eq!(view.special_payload_size(false), 4);
     }
 
     #[test]

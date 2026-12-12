@@ -918,6 +918,36 @@ fn cross_dir_rename_uses_deletion_dirent() {
     );
 }
 
+#[test]
+fn truncated_lzo_and_lzma_streams_are_skipped() {
+    let lzo = [
+        34, 104, 101, 108, 108, 111, 44, 32, 108, 122, 111, 32, 119, 111, 114, 108, 100, 33, 17, 0,
+        0,
+    ];
+
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"lzo", DT_REG);
+    builder.inode(&InodeSpec::compressed(
+        3,
+        COMPR_LZO,
+        &lzo[..8],
+        b"hello, lzo world!",
+    ));
+    builder.dirent(1, 1, 4, b"lzma", DT_REG);
+    builder.inode(&InodeSpec::compressed(
+        4,
+        COMPR_LZMA,
+        &LZMA_BLOCK[..10],
+        LZMA_TEXT,
+    ));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 2);
+    assert!(!extraction.path("lzo").exists());
+    assert!(!extraction.path("lzma").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn no_preserve_mode_uses_default_creation_mode() {
@@ -925,13 +955,16 @@ fn no_preserve_mode_uses_default_creation_mode() {
 
     use jeffers::MetadataOptions;
 
-    let umask_out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("umask")
-        .output()
-        .expect("umask");
-    let umask = u32::from_str_radix(String::from_utf8_lossy(&umask_out.stdout).trim(), 8)
-        .expect("parse umask");
+    // Whatever the process umask is, a plain creation gets the same mode
+    // extraction should produce when mode preservation is off.
+    let probe_dir = tempfile::tempdir().expect("probe dir");
+    let probe = probe_dir.path().join("probe");
+    std::fs::write(&probe, b"").expect("probe file");
+    let expected = fs::metadata(&probe)
+        .expect("probe metadata")
+        .permissions()
+        .mode()
+        & 0o777;
 
     let mut builder = base_image(Endianness::Little);
     builder.add_file(1, b"f", 3, b"content");
@@ -951,13 +984,13 @@ fn no_preserve_mode_uses_default_creation_mode() {
         .expect("f metadata")
         .permissions()
         .mode();
-    assert_eq!(mode & 0o777, 0o666 & !umask);
+    assert_eq!(mode & 0o777, expected);
 }
 
 #[cfg(all(unix, target_os = "linux"))]
 #[test]
 fn failed_chown_is_counted_and_mode_still_applied() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use jeffers::MetadataOptions;
 
@@ -995,10 +1028,16 @@ fn failed_chown_is_counted_and_mode_still_applied() {
     );
 
     assert_eq!(fs::read(extraction.path("f")).expect("f"), b"content");
-    assert!(extraction.report.warnings >= 1, "chown failure not counted");
-    let mode = fs::metadata(extraction.path("f"))
-        .expect("f metadata")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o7777, 0o644, "mode not applied after failed chown");
+    let meta = fs::metadata(extraction.path("f")).expect("f metadata");
+    // Either the chown failed (and was counted) or it unexpectedly succeeded
+    // (e.g. CAP_CHOWN in a container), which the uid reflects.
+    assert!(
+        extraction.report.warnings >= 1 || meta.uid() == 0,
+        "chown neither failed nor took effect"
+    );
+    assert_eq!(
+        meta.permissions().mode() & 0o7777,
+        0o644,
+        "mode not applied after failed chown"
+    );
 }

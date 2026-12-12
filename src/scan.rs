@@ -231,7 +231,10 @@ impl MagicFinders<'_> {
     }
 }
 
+/// Advance a cached next-hit. Requires `pos <= image.len()`, non-decreasing
+/// `pos`, and the same `image` slice for the lifetime of the cache.
 fn refresh(cache: &mut MagicNext, finder: &Finder<'_>, image: &[u8], pos: usize) {
+    debug_assert!(pos <= image.len());
     if matches!(cache, MagicNext::At(next) if *next >= pos) {
         return;
     }

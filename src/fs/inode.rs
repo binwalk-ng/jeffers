@@ -31,6 +31,25 @@ impl<'a> InodeView<'a> {
             .max_by_key(|node| (node.version, node.image_offset))?;
         Some(Self { nodes, latest })
     }
+
+    /// Effective payload length for a symlink or device node.
+    ///
+    /// Device nodes store their payload in `dsize`; their `isize` is zero.
+    /// Old symlink images can also leave `isize` at zero, in which case the
+    /// newest extent's `dsize` is the only length information available.
+    /// Pass `prefer_isize = true` for symlinks and `false` for devices.
+    #[must_use]
+    pub fn special_payload_size(&self, prefer_isize: bool) -> u64 {
+        if prefer_isize && self.latest.isize != 0 {
+            return u64::from(self.latest.isize);
+        }
+
+        self.nodes
+            .iter()
+            .filter(|node| node.dsize > 0)
+            .max_by_key(|node| (node.version, node.image_offset))
+            .map_or(0, |node| u64::from(node.dsize))
+    }
 }
 
 /// Read and reconstruct an inode's data in memory.
