@@ -1,5 +1,7 @@
 # jeffers
 
+[![Crates.io](https://img.shields.io/crates/v/jeffers.svg)](https://crates.io/crates/jeffers)
+
 A cross-platform JFFS2 filesystem extraction tool written in Rust. It is a
 reimplementation of [jefferson](https://github.com/onekey-sec/jefferson) aimed
 at compatible output with stricter validation of malformed images.
@@ -16,7 +18,7 @@ at compatible output with stricter validation of malformed images.
 ## Installation
 
 ```sh
-cargo install --path .
+cargo install jeffers
 ```
 
 Or build from a checkout:
