@@ -319,6 +319,7 @@ fn rename_does_not_leave_the_old_name_behind() {
     let mut builder = base_image(Endianness::Little);
     builder.dirent(1, 1, 3, b"old", DT_REG);
     builder.dirent(1, 2, 3, b"new", DT_REG);
+    builder.delete(1, b"old", 3);
     builder.inode(&InodeSpec::file(3, b"content"));
 
     let extraction = run(&builder.finish(), &ExtractOptions::default());
@@ -471,6 +472,7 @@ fn duplicate_inodes_keep_only_the_newest_dirent() {
     // with a lower version. Only the newest name per inode may be materialised.
     builder.dirent(1, 1, 2, b"a", common::DT_DIR);
     builder.dirent(1, 2, 2, b"b", common::DT_DIR);
+    builder.delete(1, b"a", 2);
     builder.inode(&InodeSpec::dir(2));
 
     let mut current = 2;
@@ -478,6 +480,7 @@ fn duplicate_inodes_keep_only_the_newest_dirent() {
         let next = current + 1;
         builder.dirent(current, 1, next, b"x", common::DT_DIR);
         builder.dirent(current, 2, next, b"y", common::DT_DIR);
+        builder.delete(current, b"x", 2);
         builder.inode(&InodeSpec::dir(next));
         current = next;
     }
@@ -602,6 +605,15 @@ fn detect_endian_handles_garbage_and_probe_limits() {
     assert_eq!(detect_endian(&builder.finish()), Endianness::Big);
 
     let mut builder = ImageBuilder::new(Endianness::Big);
+    builder.raw(&[0x85, 0x19]);
+    builder.inode(&InodeSpec::dir(1));
+    assert_eq!(
+        detect_endian(&builder.finish()),
+        Endianness::Big,
+        "leading little-endian magic bytes must not shortcut detection"
+    );
+
+    let mut builder = ImageBuilder::new(Endianness::Big);
     builder.raw(&vec![0u8; (1 << 20) + 16]);
     builder.inode(&InodeSpec::dir(1));
     assert_eq!(
@@ -660,15 +672,16 @@ fn orphan_duplicating_a_walked_path_is_skipped() {
 #[test]
 fn depth_limit_falls_back_to_orphan_extraction() {
     fn find_named(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
-        for entry in fs::read_dir(dir).ok()? {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(found) = find_named(&path, name) {
-                    return Some(found);
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if entry.file_name() == name {
+                    return Some(path);
                 }
-            } else if entry.file_name() == name {
-                return Some(path);
             }
         }
         None
@@ -723,4 +736,39 @@ fn preserve_owner_keeps_setuid_bit() {
         .permissions()
         .mode();
     assert_ne!(mode & 0o4000, 0, "setuid bit lost after chown");
+}
+
+#[test]
+fn hardlinks_keep_every_name() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"orig", DT_REG);
+    builder.dirent(1, 2, 3, b"link", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"content"));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(fs::read(extraction.path("orig")).expect("orig"), b"content");
+    assert_eq!(fs::read(extraction.path("link")).expect("link"), b"content");
+}
+
+#[test]
+fn cross_dir_rename_uses_deletion_dirent() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_dir(1, b"A", 2);
+    builder.add_dir(1, b"B", 3);
+    // Versions are per-parent counters: the name in B can carry a lower
+    // version than the one it replaced in A.
+    builder.dirent(2, 2, 4, b"old", DT_REG);
+    builder.inode(&InodeSpec::file(4, b"content"));
+    builder.delete(2, b"old", 3);
+    builder.dirent(3, 1, 4, b"new", DT_REG);
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(!extraction.path("A/old").exists());
+    assert_eq!(
+        fs::read(extraction.path("B/new")).expect("B/new"),
+        b"content"
+    );
 }

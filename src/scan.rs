@@ -92,19 +92,34 @@ impl NodeIndex<'_> {
     }
 }
 
+fn first_header_valid(image: &[u8], endian: Endianness) -> bool {
+    let Some(bytes) = image.get(..NODE_HEADER_SIZE) else {
+        return false;
+    };
+    let Some(header) = NodeHeader::parse(bytes, endian) else {
+        return false;
+    };
+    header.magic_ok() && header.hdr_crc_ok && header.totlen as usize >= NODE_HEADER_SIZE
+}
+
 /// Detect the byte order of an image.
 ///
-/// The first two bytes are checked first. If they are not a magic value, both
-/// byte orders are probed and the one with more valid node headers wins.
+/// A magic value at the very start wins when the header there is valid.
+/// Otherwise both byte orders are probed over the first MiB and the one with
+/// more valid node headers wins.
 #[must_use]
 pub fn detect_endian(image: &[u8]) -> Endianness {
     if let Ok((raw, _)) = U16::ref_from_prefix(image) {
         let little = raw.get(Endianness::Little);
-        if little == JFFS2_MAGIC || little == JFFS2_OLD_MAGIC {
+        if (little == JFFS2_MAGIC || little == JFFS2_OLD_MAGIC)
+            && first_header_valid(image, Endianness::Little)
+        {
             return Endianness::Little;
         }
         let big = raw.get(Endianness::Big);
-        if big == JFFS2_MAGIC || big == JFFS2_OLD_MAGIC {
+        if (big == JFFS2_MAGIC || big == JFFS2_OLD_MAGIC)
+            && first_header_valid(image, Endianness::Big)
+        {
             return Endianness::Big;
         }
     }

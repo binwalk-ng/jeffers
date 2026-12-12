@@ -60,8 +60,8 @@ allocations. `--list` prints entries even with `--quiet`.
 
 For well-formed images, `jeffers` extracts the same files, directories,
 symlinks, and device nodes as Jefferson. Dirents are resolved with
-"newest version wins" per `(parent, name)` and per inode, so a rename leaves
-no stale copy, and deletion dirents are honored. Dirents whose parent chain
+"newest version wins" per `(parent, name)`; deletion dirents are honored
+and hardlinks keep every name. Dirents whose parent chain
 never reaches the root are extracted at their longest known relative path.
 
 The differences below are intentional:
@@ -78,6 +78,7 @@ The differences below are intentional:
 | Byte order | First two bytes, then big-endian. | Probes up to 1 MiB of node headers; finds both magics anywhere in the image. |
 | Non-UTF-8 names | Decode error. | Preserved on Unix; sanitized on Windows. |
 | Deletion dirents | Keyed by inode only, so a deletion (`ino == 0`) does not suppress the original entry; the file is still extracted. | `ino == 0` deletion dirents remove the named entry. |
+| Hardlinks | Only the newest name for an inode is kept. | Every name is extracted. |
 | Truncation | Writes every extent without sizing to `isize`, leaving stale tail bytes and missing holes. | Sizes output to the newest `isize`, truncating stale tails and padding holes. |
 | Replaced names | Keeps both dirents; whichever is written first wins (scan order). | Newest dirent for `(parent, name)` wins. |
 | No valid nodes | Prints zero counts and exits 0. | Fails with an error (exit 1). |
