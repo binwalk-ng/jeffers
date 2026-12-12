@@ -1,4 +1,5 @@
 //! Command-line compatibility tests.
+#![cfg(feature = "cli")]
 
 mod common;
 

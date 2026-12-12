@@ -124,9 +124,9 @@ enum EntryOutcome {
 ///
 /// Returns an error if the destination cannot be prepared. Per-entry failures
 /// are recorded in the report and do not abort the extraction.
-pub fn extract(
+pub fn extract<'a>(
     image: &[u8],
-    index: &NodeIndex,
+    index: &'a NodeIndex<'a>,
     dest: &Path,
     options: &ExtractOptions,
 ) -> Result<ExtractReport> {
@@ -276,7 +276,7 @@ fn remove_existing(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn target_path(dest: &Path, components: &[Vec<u8>], policy: NamePolicy) -> Result<Option<PathBuf>> {
+fn target_path(dest: &Path, components: &[&[u8]], policy: NamePolicy) -> Result<Option<PathBuf>> {
     let mut path = dest.to_path_buf();
     for component in components {
         match component_to_os(component, policy)? {
@@ -800,7 +800,7 @@ fn file_times(atime: u32, mtime: u32) -> std::fs::FileTimes {
 
 /// Format path components as a lossy, `/`-joined string.
 #[must_use]
-pub fn format_path(components: &[Vec<u8>]) -> String {
+pub fn format_path(components: &[&[u8]]) -> String {
     components
         .iter()
         .map(|component| String::from_utf8_lossy(component))

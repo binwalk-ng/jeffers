@@ -10,7 +10,7 @@
 //! In both cases we reconstruct a standard 13-byte `.lzma` header before
 //! handing the stream to the decoder.
 
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Read};
 
 use crate::error::{Error, Result};
 
@@ -19,33 +19,31 @@ const LZMA_DICT_SIZE: u32 = 0x2000;
 
 /// Decompress a JFFS2 LZMA stream that has no header.
 pub fn decompress(data: &[u8], dsize: usize) -> Result<Vec<u8>> {
-    let mut stream = Vec::with_capacity(13 + data.len());
-    stream.push(LZMA_PROPERTIES);
-    stream.extend_from_slice(&LZMA_DICT_SIZE.to_le_bytes());
-    stream.extend_from_slice(&(dsize as u64).to_le_bytes());
-    stream.extend_from_slice(data);
-    decode(&stream, dsize)
+    let mut header = [0u8; 13];
+    header[0] = LZMA_PROPERTIES;
+    header[1..5].copy_from_slice(&LZMA_DICT_SIZE.to_le_bytes());
+    header[5..13].copy_from_slice(&(dsize as u64).to_le_bytes());
+    decode(Cursor::new(&header).chain(Cursor::new(data)), dsize)
 }
 
 /// Decompress a JFFS2 LZMA stream with a 5-byte header but no size field.
 pub fn decompress_no_size(data: &[u8], dsize: usize) -> Result<Vec<u8>> {
-    if data.len() < 5 {
+    let Some((header, rest)) = data.split_first_chunk::<5>() else {
         return Err(Error::Decompression(
             "lzma: stream is shorter than the 5-byte header".into(),
         ));
-    }
+    };
 
-    let mut stream = Vec::with_capacity(13 + data.len() - 5);
-    stream.extend_from_slice(&data[..5]);
-    stream.extend_from_slice(&(dsize as u64).to_le_bytes());
-    stream.extend_from_slice(&data[5..]);
-    decode(&stream, dsize)
+    let mut stream_header = [0u8; 13];
+    stream_header[..5].copy_from_slice(header);
+    stream_header[5..13].copy_from_slice(&(dsize as u64).to_le_bytes());
+    decode(Cursor::new(&stream_header).chain(Cursor::new(rest)), dsize)
 }
 
-fn decode(stream: &[u8], dsize: usize) -> Result<Vec<u8>> {
+fn decode(stream: impl BufRead, dsize: usize) -> Result<Vec<u8>> {
     const MAX_LZMA_MEMORY: usize = 64 << 20;
 
-    let mut input = Cursor::new(stream);
+    let mut input = stream;
     let mut output = Vec::new();
     // The decoder limit must cover the expected output, not a fixed cap, so
     // large (already size-limited by the caller) extents still decode.

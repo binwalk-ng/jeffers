@@ -1,5 +1,6 @@
 //! Inode data reconstruction.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -212,17 +213,17 @@ fn insert_interval(intervals: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
 /// codecs still decode the full extent so the data CRC covers `dsize`, while
 /// `COMPR_ZERO` never allocates more than the caller needs. This keeps a small
 /// file with a large zero extent from triggering a large allocation.
-fn node_data(
-    image: &[u8],
+fn node_data<'a>(
+    image: &'a [u8],
     node: &Inode,
     needed: usize,
     options: &ExtractOptions,
-) -> Result<Vec<u8>> {
+) -> Result<Cow<'a, [u8]>> {
     check_extent_size(node, options)?;
 
     let dsize = node.dsize as usize;
     let data = if node.compr == compression::COMPR_ZERO {
-        compression::zeroed_buffer(needed.min(dsize))?
+        Cow::Owned(compression::zeroed_buffer(needed.min(dsize))?)
     } else {
         let compressed = image
             .get(node.data_range.clone())
@@ -230,7 +231,18 @@ fn node_data(
                 offset: node.data_range.start as u64,
                 reason: "inode data range is outside the image".into(),
             })?;
-        compression::decompress(node.compr, compressed, dsize)?
+        match node.compr {
+            compression::COMPR_NONE | compression::COMPR_COPY => {
+                if compressed.len() != dsize {
+                    return Err(Error::Decompression(format!(
+                        "expected {dsize} decompressed bytes, got {}",
+                        compressed.len()
+                    )));
+                }
+                Cow::Borrowed(compressed)
+            }
+            _ => Cow::Owned(compression::decompress(node.compr, compressed, dsize)?),
+        }
     };
 
     verify_data_crc(node, &data, options)?;

@@ -52,9 +52,9 @@ impl EntryKind {
 #[derive(Debug, Clone)]
 pub struct Entry<'a> {
     /// Path components, relative to the extraction root.
-    pub path: Vec<Vec<u8>>,
+    pub path: Vec<&'a [u8]>,
     /// The dirent that produced this entry.
-    pub dirent: &'a Dirent,
+    pub dirent: &'a Dirent<'a>,
     /// Inode number.
     pub ino: u32,
     /// Entry kind.
@@ -86,14 +86,14 @@ pub struct Tree<'a> {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
-struct DirKey {
+struct DirKey<'a> {
     pino: u32,
-    name: Vec<u8>,
+    name: &'a [u8],
 }
 
 struct Walk<'a, 'c> {
-    children: &'c HashMap<u32, Vec<&'a Dirent>>,
-    index: &'a NodeIndex,
+    children: &'c HashMap<u32, Vec<&'a Dirent<'a>>>,
+    index: &'a NodeIndex<'a>,
     ancestors: HashSet<u32>,
     visited_dirs: HashSet<u32>,
 }
@@ -106,9 +106,9 @@ struct Walk<'a, 'c> {
 /// Dirents outside the root tree are emitted at their longest known relative
 /// path.
 #[must_use]
-pub fn build_tree(index: &NodeIndex) -> Tree<'_> {
+pub fn build_tree<'a>(index: &'a NodeIndex<'a>) -> Tree<'a> {
     let resolved = resolve_dirents(index);
-    let mut by_ino: HashMap<u32, &Dirent> = HashMap::new();
+    let mut by_ino: HashMap<u32, &Dirent<'a>> = HashMap::new();
     for dirent in resolved.values() {
         by_ino.insert(dirent.ino, *dirent);
     }
@@ -131,14 +131,14 @@ pub fn build_tree(index: &NodeIndex) -> Tree<'_> {
     // Dirents whose parent chain never reaches the root are still extracted,
     // using the longest chain of known parent names. This is Jefferson's
     // relative-path fallback and avoids losing data from partial images.
-    let mut orphans: Vec<&Dirent> = resolved
+    let mut orphans: Vec<&Dirent<'a>> = resolved
         .values()
         .copied()
         .filter(|dirent| !walker.visited_dirs.contains(&dirent.pino))
         .collect();
     orphans.sort_by_key(|dirent| (dirent.offset, dirent.ino));
 
-    let mut seen_paths: HashSet<Vec<Vec<u8>>> = tree
+    let mut seen_paths: HashSet<Vec<&[u8]>> = tree
         .entries
         .iter()
         .map(|entry| entry.path.clone())
@@ -151,7 +151,7 @@ pub fn build_tree(index: &NodeIndex) -> Tree<'_> {
             tree.stats.warnings += 1;
             warn!(
                 "dirent {:?} references missing inode {}",
-                String::from_utf8_lossy(&dirent.name),
+                String::from_utf8_lossy(dirent.name),
                 dirent.ino
             );
             continue;
@@ -163,7 +163,7 @@ pub fn build_tree(index: &NodeIndex) -> Tree<'_> {
             warn!(
                 "dirent {:?} resolves to a path already present in the tree; \
                  skipping the duplicate",
-                String::from_utf8_lossy(&dirent.name)
+                String::from_utf8_lossy(dirent.name)
             );
             continue;
         }
@@ -193,14 +193,14 @@ pub fn build_tree(index: &NodeIndex) -> Tree<'_> {
 /// The per-inode rule mirrors Jefferson's dirent dictionary and prevents a
 /// rename from leaving the old name behind as a stale extra file. Ties keep
 /// the dirent found first in image order, like Jefferson's strict `>` check.
-fn resolve_dirents(index: &NodeIndex) -> HashMap<DirKey, &Dirent> {
-    let mut resolved: HashMap<DirKey, &Dirent> = HashMap::new();
-    let mut latest_by_ino: HashMap<u32, (u32, DirKey)> = HashMap::new();
+fn resolve_dirents<'a>(index: &'a NodeIndex<'a>) -> HashMap<DirKey<'a>, &'a Dirent<'a>> {
+    let mut resolved: HashMap<DirKey<'a>, &'a Dirent<'a>> = HashMap::new();
+    let mut latest_by_ino: HashMap<u32, (u32, DirKey<'a>)> = HashMap::new();
 
     for dirent in &index.dirents {
         let key = DirKey {
             pino: dirent.pino,
-            name: dirent.name.clone(),
+            name: dirent.name,
         };
 
         if resolved
@@ -230,20 +230,22 @@ fn resolve_dirents(index: &NodeIndex) -> HashMap<DirKey, &Dirent> {
     resolved
 }
 
-fn build_children<'a>(resolved: &HashMap<DirKey, &'a Dirent>) -> HashMap<u32, Vec<&'a Dirent>> {
-    let mut children: HashMap<u32, Vec<&'a Dirent>> = HashMap::new();
+fn build_children<'a>(
+    resolved: &HashMap<DirKey<'a>, &'a Dirent<'a>>,
+) -> HashMap<u32, Vec<&'a Dirent<'a>>> {
+    let mut children: HashMap<u32, Vec<&'a Dirent<'a>>> = HashMap::new();
     for dirent in resolved.values() {
         children.entry(dirent.pino).or_default().push(*dirent);
     }
     for dirents in children.values_mut() {
-        dirents.sort_by(|a, b| a.name.cmp(&b.name));
+        dirents.sort_by(|a, b| a.name.cmp(b.name));
     }
     children
 }
 
 /// Build an orphan's path from the longest chain of known parent names.
-fn orphan_path(dirent: &Dirent, by_ino: &HashMap<u32, &Dirent>) -> Vec<Vec<u8>> {
-    let mut components = vec![dirent.name.clone()];
+fn orphan_path<'a>(dirent: &Dirent<'a>, by_ino: &HashMap<u32, &Dirent<'a>>) -> Vec<&'a [u8]> {
+    let mut components = vec![dirent.name];
     let mut pino = dirent.pino;
     let mut seen = HashSet::from([dirent.ino]);
 
@@ -254,7 +256,7 @@ fn orphan_path(dirent: &Dirent, by_ino: &HashMap<u32, &Dirent>) -> Vec<Vec<u8>> 
         let Some(parent) = by_ino.get(&pino) else {
             break;
         };
-        components.push(parent.name.clone());
+        components.push(parent.name);
         pino = parent.pino;
     }
 
@@ -263,7 +265,7 @@ fn orphan_path(dirent: &Dirent, by_ino: &HashMap<u32, &Dirent>) -> Vec<Vec<u8>> 
 }
 
 impl<'a> Walk<'a, '_> {
-    fn walk(&mut self, tree: &mut Tree<'a>, pino: u32, path: &mut Vec<Vec<u8>>, depth: usize) {
+    fn walk(&mut self, tree: &mut Tree<'a>, pino: u32, path: &mut Vec<&'a [u8]>, depth: usize) {
         if depth > MAX_DEPTH {
             // Leave this directory unvisited so its children fall back to
             // orphan resolution instead of being dropped with the subtree.
@@ -273,7 +275,7 @@ impl<'a> Walk<'a, '_> {
             return;
         }
 
-        let dirents: Vec<&Dirent> = self.children.get(&pino).cloned().unwrap_or_default();
+        let dirents: Vec<&Dirent<'a>> = self.children.get(&pino).cloned().unwrap_or_default();
         for dirent in dirents {
             if dirent.ino == 0 {
                 continue;
@@ -284,14 +286,14 @@ impl<'a> Walk<'a, '_> {
                 tree.stats.warnings += 1;
                 warn!(
                     "dirent {:?} references missing inode {}",
-                    String::from_utf8_lossy(&dirent.name),
+                    String::from_utf8_lossy(dirent.name),
                     dirent.ino
                 );
                 continue;
             };
 
             let kind = EntryKind::from_mode(inode.mode);
-            path.push(dirent.name.clone());
+            path.push(dirent.name);
             tree.entries.push(Entry {
                 path: path.clone(),
                 dirent,
@@ -313,7 +315,7 @@ impl<'a> Walk<'a, '_> {
                             "directory inode {} is reachable through more than one path; \
                              not descending again ({:?})",
                             dirent.ino,
-                            String::from_utf8_lossy(&dirent.name)
+                            String::from_utf8_lossy(dirent.name)
                         );
                     }
                     self.ancestors.remove(&dirent.ino);
@@ -323,7 +325,7 @@ impl<'a> Walk<'a, '_> {
                     warn!(
                         "directory cycle detected at inode {} ({:?})",
                         dirent.ino,
-                        String::from_utf8_lossy(&dirent.name)
+                        String::from_utf8_lossy(dirent.name)
                     );
                 }
             }

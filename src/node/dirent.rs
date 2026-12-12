@@ -13,7 +13,7 @@ use super::raw::RawDirent;
 
 /// A parsed JFFS2 directory entry.
 #[derive(Debug, Clone)]
-pub struct Dirent {
+pub struct Dirent<'a> {
     /// Parent inode number.
     pub pino: u32,
     /// Directory entry version.
@@ -24,8 +24,8 @@ pub struct Dirent {
     pub mctime: u32,
     /// Directory entry type (DT_*).
     pub dirent_type: u8,
-    /// Entry name.
-    pub name: Vec<u8>,
+    /// Entry name, borrowed from the image.
+    pub name: &'a [u8],
     /// Absolute offset of the node in the image.
     pub offset: u64,
     /// Whether the node CRC matched.
@@ -36,14 +36,14 @@ pub struct Dirent {
     pub name_crc: u32,
 }
 
-impl Dirent {
+impl<'a> Dirent<'a> {
     /// Parse a dirent from a complete node buffer.
     ///
     /// # Errors
     ///
     /// Returns an error if the buffer is shorter than the dirent header or the
     /// declared name extends past the end of the node.
-    pub fn parse(bytes: &[u8], offset: u64, endian: Endianness) -> Result<Self> {
+    pub fn parse(bytes: &'a [u8], offset: u64, endian: Endianness) -> Result<Self> {
         let (raw, _) = RawDirent::ref_from_prefix(bytes).map_err(|_| Error::CorruptNode {
             offset,
             reason: format!(
@@ -72,7 +72,7 @@ impl Dirent {
 
         let node_crc = raw.node_crc.get(endian);
         let name_crc = raw.name_crc.get(endian);
-        let name = bytes[name_start..name_end].to_vec();
+        let name = &bytes[name_start..name_end];
 
         Ok(Self {
             pino: raw.pino.get(endian),
@@ -81,7 +81,7 @@ impl Dirent {
             mctime: raw.mctime.get(endian),
             dirent_type: raw.dirent_type,
             node_crc_ok: mtd_crc(&bytes[..offset_of!(RawDirent, node_crc)]) == node_crc,
-            name_crc_ok: mtd_crc(&name) == name_crc,
+            name_crc_ok: mtd_crc(name) == name_crc,
             name_crc,
             name,
             offset,

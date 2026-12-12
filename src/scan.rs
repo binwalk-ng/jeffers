@@ -65,18 +65,18 @@ pub struct ScanOptions {
 
 /// Index of the nodes found in an image.
 #[derive(Debug)]
-pub struct NodeIndex {
+pub struct NodeIndex<'a> {
     /// Detected byte order.
     pub endian: Endianness,
     /// Directory entries in image order.
-    pub dirents: Vec<Dirent>,
+    pub dirents: Vec<Dirent<'a>>,
     /// Inodes grouped by inode number, sorted by version.
     pub inodes: BTreeMap<u32, Vec<Inode>>,
     /// Scan statistics.
     pub stats: ScanStats,
 }
 
-impl NodeIndex {
+impl NodeIndex<'_> {
     /// All inode versions for `ino`, oldest first.
     #[must_use]
     pub fn inodes_for(&self, ino: u32) -> Option<&[Inode]> {
@@ -186,7 +186,7 @@ fn next_magic_offset(image: &[u8], pos: usize, endian: Endianness) -> Option<usi
 /// # Errors
 ///
 /// Returns an error if no valid JFFS2 node could be found in the image.
-pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
+pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex<'_>> {
     scan_with_options(image, endian, ScanOptions::default())
 }
 
@@ -201,7 +201,7 @@ pub fn scan_with_options(
     image: &[u8],
     endian: Endianness,
     options: ScanOptions,
-) -> Result<NodeIndex> {
+) -> Result<NodeIndex<'_>> {
     let mut stats = ScanStats::default();
     let mut dirents = Vec::new();
     let mut inodes: BTreeMap<u32, Vec<Inode>> = BTreeMap::new();
@@ -380,7 +380,10 @@ fn count_valid_headers(image: &[u8], endian: Endianness) -> usize {
         };
         if header.magic_ok() && header.hdr_crc_ok && header.totlen as usize >= NODE_HEADER_SIZE {
             count += 1;
-            pos = offset + (header.totlen as usize).next_multiple_of(4).max(1);
+            let padded = (header.totlen as usize)
+                .checked_next_multiple_of(4)
+                .unwrap_or(usize::MAX);
+            pos = offset.saturating_add(padded.max(1));
         } else {
             pos = offset + 1;
         }
