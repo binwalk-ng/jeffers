@@ -46,7 +46,7 @@ impl Image {
         // reported length of zero goes straight to the fallback: special
         // files can report 0 while still having content.
         let data = if file.metadata()?.len() == 0 {
-            ImageData::Owned(read_all(&file)?)
+            ImageData::Owned(read_capped(&file)?)
         } else {
             #[allow(unsafe_code)]
             let mapped = unsafe { Mmap::map(&file) };
@@ -68,6 +68,23 @@ impl Image {
 fn read_all(mut file: &File) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read a file whose reported length is zero (special files can still have
+/// content). The cap keeps endless streams from being read forever.
+fn read_capped(mut file: &File) -> Result<Vec<u8>> {
+    const MAX_UNREPORTED_SIZE: u64 = 4 << 30;
+
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(MAX_UNREPORTED_SIZE + 1)
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_UNREPORTED_SIZE {
+        return Err(Error::InvalidImage(
+            "image from a zero-length special file exceeds 4 GiB".into(),
+        ));
+    }
     Ok(buf)
 }
 

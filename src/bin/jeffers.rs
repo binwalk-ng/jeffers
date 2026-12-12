@@ -222,7 +222,8 @@ pub fn run(cli: &Cli) -> Result<()> {
         if !cli.quiet {
             println!(
                 "dry run: {} entries, {} warnings",
-                tree.stats.entries, tree.stats.warnings
+                tree.stats.entries,
+                tree.stats.warnings + scan_warnings
             );
         }
         return Ok(());

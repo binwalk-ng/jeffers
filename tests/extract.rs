@@ -466,7 +466,7 @@ fn extracts_legacy_symlink_with_zero_isize() {
 }
 
 #[test]
-fn duplicate_inodes_keep_only_the_newest_dirent() {
+fn renamed_directories_do_not_duplicate_subtrees() {
     const DEPTH: u32 = 20;
 
     let mut builder = base_image(Endianness::Little);
@@ -916,4 +916,89 @@ fn cross_dir_rename_uses_deletion_dirent() {
         fs::read(extraction.path("B/new")).expect("B/new"),
         b"content"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_preserve_mode_uses_default_creation_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use jeffers::MetadataOptions;
+
+    let umask_out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask")
+        .output()
+        .expect("umask");
+    let umask = u32::from_str_radix(String::from_utf8_lossy(&umask_out.stdout).trim(), 8)
+        .expect("parse umask");
+
+    let mut builder = base_image(Endianness::Little);
+    builder.add_file(1, b"f", 3, b"content");
+
+    let extraction = run(
+        &builder.finish(),
+        &ExtractOptions {
+            metadata: MetadataOptions {
+                mode: false,
+                ..MetadataOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+
+    let mode = fs::metadata(extraction.path("f"))
+        .expect("f metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o666 & !umask);
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+#[test]
+fn failed_chown_is_counted_and_mode_still_applied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use jeffers::MetadataOptions;
+
+    let status = fs::read_to_string("/proc/self/status").expect("status");
+    let uid_line = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .expect("Uid line");
+    let euid: u32 = uid_line
+        .split_whitespace()
+        .nth(2)
+        .expect("euid field")
+        .parse()
+        .expect("euid parses");
+    if euid == 0 {
+        return; // Root can chown to anyone; nothing to fail.
+    }
+
+    let mut spec = InodeSpec::file(3, b"content");
+    spec.uid = 0;
+    spec.gid = 0;
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"f", DT_REG);
+    builder.inode(&spec);
+
+    let extraction = run(
+        &builder.finish(),
+        &ExtractOptions {
+            metadata: MetadataOptions {
+                owner: true,
+                ..MetadataOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+
+    assert_eq!(fs::read(extraction.path("f")).expect("f"), b"content");
+    assert!(extraction.report.warnings >= 1, "chown failure not counted");
+    let mode = fs::metadata(extraction.path("f"))
+        .expect("f metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o644, "mode not applied after failed chown");
 }

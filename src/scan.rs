@@ -101,7 +101,9 @@ fn first_header_valid(image: &[u8], endian: Endianness) -> bool {
     let Some(header) = NodeHeader::parse(bytes, endian) else {
         return false;
     };
-    header.magic_ok() && header.hdr_crc_ok && header.totlen as usize >= NODE_HEADER_SIZE
+    header.magic_ok()
+        && header.hdr_crc_ok
+        && (NODE_HEADER_SIZE..=image.len()).contains(&(header.totlen as usize))
 }
 
 /// Detect the byte order of an image.
@@ -166,7 +168,7 @@ fn crc_gate(
                 reason: format!("{what} CRC mismatch"),
             });
         }
-        warn!("0x{offset:08X}: {what} CRC mismatch");
+        debug!("0x{offset:08X}: {what} CRC mismatch");
         return Ok(CrcGate::SkipNode);
     }
     if policy == CrcPolicy::Ignore {
@@ -183,9 +185,18 @@ fn crc_gate(
     Ok(CrcGate::Proceed)
 }
 
+#[derive(Clone, Copy)]
+enum MagicNext {
+    Unsearched,
+    At(usize),
+    Exhausted,
+}
+
 struct MagicFinders<'a> {
     new_magic: Finder<'a>,
     old_magic: Finder<'a>,
+    new_next: MagicNext,
+    old_next: MagicNext,
 }
 
 impl MagicFinders<'_> {
@@ -194,22 +205,42 @@ impl MagicFinders<'_> {
             Endianness::Little => Self {
                 new_magic: Finder::new(&NEW_MAGIC_LE),
                 old_magic: Finder::new(&OLD_MAGIC_LE),
+                new_next: MagicNext::Unsearched,
+                old_next: MagicNext::Unsearched,
             },
             Endianness::Big => Self {
                 new_magic: Finder::new(&NEW_MAGIC_BE),
                 old_magic: Finder::new(&OLD_MAGIC_BE),
+                new_next: MagicNext::Unsearched,
+                old_next: MagicNext::Unsearched,
             },
         }
     }
 
-    fn next_offset(&self, image: &[u8], pos: usize) -> Option<usize> {
-        let haystack = &image[pos..];
-        match (self.new_magic.find(haystack), self.old_magic.find(haystack)) {
-            (Some(a), Some(b)) => Some(pos + a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(pos + a),
-            (None, None) => None,
+    fn next_offset(&mut self, image: &[u8], pos: usize) -> Option<usize> {
+        // Cache each pattern's next hit so a pattern that never occurs is
+        // scanned for once, not once per node.
+        refresh(&mut self.new_next, &self.new_magic, image, pos);
+        refresh(&mut self.old_next, &self.old_magic, image, pos);
+        match (self.new_next, self.old_next) {
+            (MagicNext::At(a), MagicNext::At(b)) => Some(a.min(b)),
+            (MagicNext::At(a), _) => Some(a),
+            (_, MagicNext::At(b)) => Some(b),
+            _ => None,
         }
     }
+}
+
+fn refresh(cache: &mut MagicNext, finder: &Finder<'_>, image: &[u8], pos: usize) {
+    if matches!(cache, MagicNext::At(next) if *next >= pos) {
+        return;
+    }
+    if matches!(cache, MagicNext::Exhausted) {
+        return;
+    }
+    *cache = finder
+        .find(&image[pos..])
+        .map_or(MagicNext::Exhausted, |found| MagicNext::At(pos + found));
 }
 
 /// Scan an image and collect its nodes.
@@ -236,7 +267,7 @@ pub fn scan_with_options(
     let mut stats = ScanStats::default();
     let mut dirents = Vec::new();
     let mut inodes: BTreeMap<u32, Vec<Inode>> = BTreeMap::new();
-    let finders = MagicFinders::new(endian);
+    let mut finders = MagicFinders::new(endian);
 
     let mut pos = 0usize;
     while pos < image.len() {
@@ -396,7 +427,7 @@ pub fn scan_with_options(
 }
 
 fn count_valid_headers(image: &[u8], endian: Endianness) -> usize {
-    let finders = MagicFinders::new(endian);
+    let mut finders = MagicFinders::new(endian);
     let mut count = 0usize;
     let mut pos = 0usize;
     while pos < image.len() && count < 128 {

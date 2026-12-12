@@ -16,7 +16,7 @@ use crate::scan::CrcPolicy;
 /// The newest metadata for an inode plus all of its data extents.
 #[derive(Debug, Clone, Copy)]
 pub struct InodeView<'a> {
-    /// All inode versions, oldest first.
+    /// All inode versions, in any order.
     pub nodes: &'a [Inode],
     /// Newest inode version.
     pub latest: &'a Inode,

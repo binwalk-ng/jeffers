@@ -523,9 +523,10 @@ fn extract_file(
 
     let mut builder = OpenOptions::new();
     builder.write(true).create_new(true);
-    // Start owner-only; the image mode is applied after writing.
+    // When the image mode will be applied afterwards, start owner-only
+    // until then; otherwise keep the usual umask-based creation mode.
     #[cfg(unix)]
-    {
+    if options.metadata.mode {
         use std::os::unix::fs::OpenOptionsExt;
         builder.mode(0o600);
     }
@@ -770,18 +771,29 @@ fn apply_metadata(
     use std::os::unix::fs::PermissionsExt;
 
     // Chown first: it clears setuid/setgid bits, so chmod must come after.
-    if options.metadata.owner
-        && let Err(err) = std::os::unix::fs::chown(path, Some(u32::from(uid)), Some(u32::from(gid)))
+    // Failures are reported to the caller (which warns and counts them) after
+    // the remaining steps have had their chance.
+    let mut failure: Option<io::Error> = if options.metadata.owner {
+        std::os::unix::fs::chown(path, Some(u32::from(uid)), Some(u32::from(gid))).err()
+    } else {
+        None
+    };
+
+    if options.metadata.mode
+        && let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+        && failure.is_none()
     {
-        warn!("failed to chown {}: {err}", path.display());
+        failure = Some(err);
     }
 
-    if options.metadata.mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))?;
+    if let Err(err) = set_times(path, atime, mtime, options)
+        && failure.is_none()
+        && let Error::Io(io_err) = err
+    {
+        failure = Some(io_err);
     }
 
-    set_times(path, atime, mtime, options)?;
-    Ok(())
+    failure.map_or(Ok(()), |err| Err(err.into()))
 }
 
 #[cfg(not(unix))]
