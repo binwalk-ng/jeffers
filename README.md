@@ -56,6 +56,10 @@ Both accept `0` to disable the limit. Keep both limits enabled for
 untrusted images; disabling them lets a crafted image force very large
 allocations. `--list` prints entries even with `--quiet`.
 
+Extraction restores setuid/setgid bits and creates device nodes with the
+image's major/minor numbers. Only extract untrusted images as root if you
+accept planted setuid binaries and device nodes.
+
 ## Differences from Jefferson
 
 For well-formed images, `jeffers` extracts the same files, directories,
@@ -81,7 +85,7 @@ The differences below are intentional:
 | Hardlinks | Only the newest name for an inode is kept. | Every name is extracted. |
 | Truncation | Writes every extent without sizing to `isize`, leaving stale tail bytes and missing holes. | Sizes output to the newest `isize`, truncating stale tails and padding holes. |
 | Replaced names | Keeps both dirents; whichever is written first wins (scan order). | Newest dirent for `(parent, name)` wins. |
-| No valid nodes | Prints zero counts and exits 0. | Fails with an error (exit 1). |
+| No valid nodes | Prints zero counts and exits 0. | Errors (exit 1) when the image contains no nodes at all. |
 | Extra flags | — | `--endian`, `--strict-crc`, `--ignore-crc`, `--list`, `--dry-run`, `--name-policy`, `--max-file-size`, `--max-extent-size`, `--preserve-owner`. |
 
 ## Platform support

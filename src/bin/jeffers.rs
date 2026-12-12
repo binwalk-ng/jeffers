@@ -78,7 +78,7 @@ pub struct Cli {
     #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
     pub verbose: u8,
 
-    /// Suppress non-error output.
+    /// Suppress non-error output. Overrides --verbose.
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,
 
@@ -99,7 +99,7 @@ pub struct Cli {
     #[arg(long = "list")]
     pub list: bool,
 
-    /// Scan and report without writing files.
+    /// Scan and report without writing files. Decompression is not attempted.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
@@ -116,11 +116,11 @@ pub struct Cli {
     pub preserve_owner: bool,
 
     /// Maximum output or in-memory reconstruction size, in bytes. Zero means no limit.
-    #[arg(long = "max-file-size", value_name = "BYTES", default_value_t = 1u64 << 30)]
+    #[arg(long = "max-file-size", value_name = "BYTES", default_value_t = jeffers::extract::DEFAULT_MAX_FILE_SIZE.get())]
     pub max_file_size: u64,
 
     /// Maximum decompressed size of a single inode extent, in bytes. Zero means no limit.
-    #[arg(long = "max-extent-size", value_name = "BYTES", default_value_t = 64u64 << 20)]
+    #[arg(long = "max-extent-size", value_name = "BYTES", default_value_t = jeffers::extract::DEFAULT_MAX_EXTENT_SIZE.get())]
     pub max_extent_size: u64,
 
     /// How to handle names that are invalid on this platform.
@@ -200,6 +200,15 @@ pub fn run(cli: &Cli) -> Result<()> {
         println!("Jffs2_raw_inode count: {}", index.stats.inodes);
     }
 
+    let scan_warnings =
+        index.stats.malformed + index.stats.header_crc_failures + index.stats.crc_warnings;
+    if !cli.quiet && scan_warnings > 0 {
+        println!(
+            "scan warnings: {} malformed, {} header CRC failures, {} CRC warnings",
+            index.stats.malformed, index.stats.header_crc_failures, index.stats.crc_warnings
+        );
+    }
+
     if cli.list {
         let tree = build_tree(&index);
         for entry in &tree.entries {
@@ -242,7 +251,9 @@ pub fn run(cli: &Cli) -> Result<()> {
         );
         println!(
             "extracted {} entries, skipped {}, warnings {}",
-            report.extracted, report.skipped, report.warnings
+            report.extracted,
+            report.skipped,
+            report.warnings + scan_warnings
         );
     }
 

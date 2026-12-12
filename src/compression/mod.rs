@@ -42,6 +42,10 @@ pub(crate) fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
 
 /// Decompress a node payload into exactly `dsize` bytes.
 ///
+/// The output buffer is sized by `dsize` up front, so callers handling
+/// untrusted input must bound `dsize` themselves first (extraction does,
+/// via its size limits).
+///
 /// # Errors
 ///
 /// Returns an error if the compression algorithm is unsupported, the stream
@@ -91,6 +95,9 @@ pub fn decompress(algorithm: u8, data: &[u8], dsize: usize) -> Result<Vec<u8>> {
 }
 
 /// Compute the CRC of a decompressed extent.
+///
+/// `data` must be the decompressed bytes. For `COMPR_ZERO` the CRC is
+/// computed from `dsize` instead, so `data` may be truncated or empty.
 #[must_use]
 pub fn data_crc(algorithm: u8, data: &[u8], dsize: usize) -> u32 {
     if algorithm == COMPR_ZERO {

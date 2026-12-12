@@ -89,4 +89,19 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --all-targets --all-features
 
+  no-default-features:
+    name: Library only (no default features)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Code checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Run tests (no default features)
+        run: cargo test --locked --workspace --all-targets --no-default-features
+
 

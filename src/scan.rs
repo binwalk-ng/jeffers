@@ -86,9 +86,11 @@ impl NodeIndex<'_> {
     /// The newest inode version for `ino`.
     #[must_use]
     pub fn latest_inode(&self, ino: u32) -> Option<&Inode> {
-        self.inodes
-            .get(&ino)
-            .and_then(|nodes| nodes.iter().max_by_key(|node| (node.version, node.offset)))
+        self.inodes.get(&ino).and_then(|nodes| {
+            nodes
+                .iter()
+                .max_by_key(|node| (node.version, node.image_offset))
+        })
     }
 }
 
@@ -164,7 +166,7 @@ fn crc_gate(
                 reason: format!("{what} CRC mismatch"),
             });
         }
-        debug!("0x{offset:08X}: {what} CRC mismatch");
+        warn!("0x{offset:08X}: {what} CRC mismatch");
         return Ok(CrcGate::SkipNode);
     }
     if policy == CrcPolicy::Ignore {
@@ -181,18 +183,32 @@ fn crc_gate(
     Ok(CrcGate::Proceed)
 }
 
-fn next_magic_offset(image: &[u8], pos: usize, endian: Endianness) -> Option<usize> {
-    let (new_magic, old_magic) = match endian {
-        Endianness::Little => (NEW_MAGIC_LE, OLD_MAGIC_LE),
-        Endianness::Big => (NEW_MAGIC_BE, OLD_MAGIC_BE),
-    };
-    let new_finder = Finder::new(&new_magic);
-    let old_finder = Finder::new(&old_magic);
-    let haystack = &image[pos..];
-    match (new_finder.find(haystack), old_finder.find(haystack)) {
-        (Some(a), Some(b)) => Some(pos + a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(pos + a),
-        (None, None) => None,
+struct MagicFinders<'a> {
+    new_magic: Finder<'a>,
+    old_magic: Finder<'a>,
+}
+
+impl MagicFinders<'_> {
+    fn new(endian: Endianness) -> Self {
+        match endian {
+            Endianness::Little => Self {
+                new_magic: Finder::new(&NEW_MAGIC_LE),
+                old_magic: Finder::new(&OLD_MAGIC_LE),
+            },
+            Endianness::Big => Self {
+                new_magic: Finder::new(&NEW_MAGIC_BE),
+                old_magic: Finder::new(&OLD_MAGIC_BE),
+            },
+        }
+    }
+
+    fn next_offset(&self, image: &[u8], pos: usize) -> Option<usize> {
+        let haystack = &image[pos..];
+        match (self.new_magic.find(haystack), self.old_magic.find(haystack)) {
+            (Some(a), Some(b)) => Some(pos + a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(pos + a),
+            (None, None) => None,
+        }
     }
 }
 
@@ -220,10 +236,11 @@ pub fn scan_with_options(
     let mut stats = ScanStats::default();
     let mut dirents = Vec::new();
     let mut inodes: BTreeMap<u32, Vec<Inode>> = BTreeMap::new();
+    let finders = MagicFinders::new(endian);
 
     let mut pos = 0usize;
     while pos < image.len() {
-        let Some(offset) = next_magic_offset(image, pos, endian) else {
+        let Some(offset) = finders.next_offset(image, pos) else {
             break;
         };
 
@@ -356,11 +373,12 @@ pub fn scan_with_options(
             }
         }
 
-        pos = offset + totlen.next_multiple_of(4).max(1);
+        let padded = totlen.checked_next_multiple_of(4).unwrap_or(usize::MAX);
+        pos = offset.saturating_add(padded.max(1));
     }
 
     for versions in inodes.values_mut() {
-        versions.sort_by_key(|inode| (inode.version, inode.offset));
+        versions.sort_by_key(|inode| (inode.version, inode.image_offset));
     }
 
     if stats.nodes == 0 {
@@ -378,10 +396,11 @@ pub fn scan_with_options(
 }
 
 fn count_valid_headers(image: &[u8], endian: Endianness) -> usize {
+    let finders = MagicFinders::new(endian);
     let mut count = 0usize;
     let mut pos = 0usize;
     while pos < image.len() && count < 128 {
-        let Some(offset) = next_magic_offset(image, pos, endian) else {
+        let Some(offset) = finders.next_offset(image, pos) else {
             break;
         };
 

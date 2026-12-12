@@ -238,6 +238,26 @@ fn name_policy_skip_skips_unsafe_names() {
 }
 
 #[test]
+fn scan_corruption_is_reported() {
+    let temp = tempdir().expect("temp dir");
+    let mut builder = ImageBuilder::new(Endianness::Little);
+    builder.inode(&InodeSpec::dir(1));
+    builder.raw_header(jeffers::node::NODETYPE_INODE, 12, true);
+    builder.add_file(1, b"file", 3, b"data");
+    let image = temp.path().join("corrupt-header.jffs2");
+    fs::write(&image, builder.finish()).expect("write image");
+
+    assert_cmd::cargo_bin_cmd!("jeffers")
+        .arg("-d")
+        .arg(temp.path().join("out"))
+        .arg(&image)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("scan warnings:"))
+        .stdout(predicate::str::contains("header CRC failures"));
+}
+
+#[test]
 fn force_does_not_delete_existing_directories() {
     let temp = tempdir().expect("temp dir");
     let image = write_image(temp.path());

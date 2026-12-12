@@ -28,12 +28,15 @@ impl<'a> InodeView<'a> {
     pub fn new(nodes: &'a [Inode]) -> Option<Self> {
         let latest = nodes
             .iter()
-            .max_by_key(|node| (node.version, node.offset))?;
+            .max_by_key(|node| (node.version, node.image_offset))?;
         Some(Self { nodes, latest })
     }
 }
 
 /// Read and reconstruct an inode's data in memory.
+///
+/// Extents are applied oldest first by `(version, image offset)`; the order
+/// of `nodes` does not matter.
 ///
 /// # Errors
 ///
@@ -65,6 +68,9 @@ pub fn read_inode_data(
 
 /// Reconstruct an inode's data directly into a file.
 ///
+/// Extents are applied oldest first by `(version, image offset)`; the order
+/// of `nodes` does not matter.
+///
 /// # Errors
 ///
 /// Returns an error if the size exceeds the configured limit, the file cannot
@@ -93,13 +99,16 @@ pub fn write_inode_to_file(
 
 /// Extents that contribute bytes: not fully overwritten by a newer extent and
 /// starting before `size`. Yields each node with its start offset and the
-/// number of bytes the caller can use.
+/// number of bytes the caller can use, oldest first by `(version, image
+/// offset)` regardless of input order.
 fn live_extents(nodes: &[Inode], size: u64) -> Vec<(&Inode, u64, usize)> {
     let stale = stale_extents(nodes, size);
-    nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|&index| (nodes[index].version, nodes[index].image_offset));
+    order
+        .into_iter()
+        .filter_map(|index| {
+            let node = &nodes[index];
             if node.dsize == 0 || stale[index] {
                 return None;
             }
@@ -131,7 +140,7 @@ const fn check_size(size: u64, options: &ExtractOptions) -> Result<()> {
 /// decompressing and CRC-checking data that cannot contribute to the output.
 fn stale_extents(nodes: &[Inode], size: u64) -> Vec<bool> {
     let mut order: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dsize > 0).collect();
-    order.sort_by_key(|&i| (nodes[i].version, nodes[i].offset));
+    order.sort_by_key(|&i| (nodes[i].version, nodes[i].image_offset));
 
     let mut covered = BTreeMap::new();
     let mut stale = vec![false; nodes.len()];
@@ -295,7 +304,7 @@ fn verify_data_crc(node: &Inode, data: &[u8], options: &ExtractOptions) -> Resul
 mod tests {
     use super::*;
 
-    fn node(version: u32, offset: u32, dsize: u32) -> Inode {
+    fn node(version: u32, offset: u32, dsize: u32, image_offset: u64) -> Inode {
         Inode {
             ino: 1,
             version,
@@ -315,12 +324,13 @@ mod tests {
             data_crc: 0,
             node_crc_ok: true,
             data_range: 0..0,
+            image_offset,
         }
     }
 
     fn naive_stale(nodes: &[Inode], size: u64) -> Vec<bool> {
         let mut order: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dsize > 0).collect();
-        order.sort_by_key(|&i| (nodes[i].version, nodes[i].offset));
+        order.sort_by_key(|&i| (nodes[i].version, nodes[i].image_offset));
         let rank: std::collections::HashMap<usize, usize> =
             order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
 
@@ -372,7 +382,14 @@ mod tests {
         for _ in 0..300 {
             let count = usize::try_from(rng.below(9)).expect("small count");
             let nodes: Vec<Inode> = (0..count)
-                .map(|_| node(rng.below(4), rng.below(20), rng.below(12)))
+                .map(|i| {
+                    node(
+                        rng.below(4),
+                        rng.below(20),
+                        rng.below(12),
+                        u64::try_from(i).expect("small index") * 7 + u64::from(rng.below(3)),
+                    )
+                })
                 .collect();
             let size = u64::from(rng.below(24));
             assert_eq!(

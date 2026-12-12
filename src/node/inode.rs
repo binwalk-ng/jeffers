@@ -55,6 +55,8 @@ pub struct Inode {
     pub node_crc_ok: bool,
     /// Absolute range of the compressed payload in the image.
     pub data_range: Range<usize>,
+    /// Absolute offset of this node in the image.
+    pub image_offset: u64,
 }
 
 impl Inode {
@@ -136,6 +138,7 @@ impl Inode {
             data_crc: raw.data_crc.get(endian),
             node_crc_ok: mtd_crc(&bytes[..offset_of!(RawInode, data_crc)]) == node_crc,
             data_range: payload_start..payload_end,
+            image_offset: data_offset,
         })
     }
 }

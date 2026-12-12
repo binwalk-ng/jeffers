@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use jeffers::compression::{COMPR_LZMA, COMPR_LZMA_NO_SIZE, COMPR_LZO, COMPR_RTIME, COMPR_ZLIB};
+use jeffers::compression::{
+    COMPR_LZMA, COMPR_LZMA_NO_SIZE, COMPR_LZO, COMPR_RTIME, COMPR_RUBINMIPS, COMPR_ZLIB,
+};
 use jeffers::node::NODETYPE_INODE;
 use jeffers::scan::{CrcPolicy, ScanOptions, scan_with_options};
 use jeffers::structures::Endianness;
@@ -750,6 +752,149 @@ fn hardlinks_keep_every_name() {
     assert_eq!(extraction.report.skipped, 0);
     assert_eq!(fs::read(extraction.path("orig")).expect("orig"), b"content");
     assert_eq!(fs::read(extraction.path("link")).expect("link"), b"content");
+}
+
+#[test]
+fn cross_dir_hardlink_keeps_both_names() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_dir(1, b"A", 2);
+    builder.add_dir(1, b"B", 3);
+    builder.dirent(2, 1, 4, b"f", DT_REG);
+    builder.dirent(3, 1, 4, b"g", DT_REG);
+    builder.inode(&InodeSpec::file(4, b"content"));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(fs::read(extraction.path("A/f")).expect("A/f"), b"content");
+    assert_eq!(fs::read(extraction.path("B/g")).expect("B/g"), b"content");
+}
+
+#[test]
+fn cross_dir_directory_rename_keeps_children() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 2, b"A", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(2));
+    builder.add_file(2, b"child", 4, b"data");
+    builder.delete(1, b"A", 2);
+    builder.dirent(1, 1, 2, b"B", common::DT_DIR);
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(!extraction.path("A").exists());
+    assert_eq!(
+        fs::read(extraction.path("B/child")).expect("B/child"),
+        b"data"
+    );
+}
+
+#[test]
+fn file_under_symlink_is_not_extracted_through_it() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_symlink(1, b"link", 2, b"target");
+    builder.dirent(2, 1, 3, b"evil", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"evil"));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 1);
+    assert!(extraction.path("link").symlink_metadata().is_ok());
+    assert!(!extraction.path("target").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn force_replaces_symlink_parent_without_following_it() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_dir(1, b"link", 2);
+    builder.add_file(2, b"f", 3, b"content");
+    let image = builder.finish();
+
+    let index = scan(&image, detect_endian(&image)).expect("scan succeeds");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("outside dir");
+    let dest = temp.path().join("out");
+    fs::create_dir(&dest).expect("dest");
+    std::os::unix::fs::symlink(&outside, dest.join("link")).expect("link");
+
+    let report = extract(
+        &image,
+        &index,
+        &dest,
+        &ExtractOptions {
+            force: true,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect("extract succeeds");
+
+    assert_eq!(report.skipped, 0);
+    assert_eq!(
+        fs::read(dest.join("link").join("f")).expect("f"),
+        b"content"
+    );
+    assert_eq!(
+        fs::read_dir(&outside).expect("outside").count(),
+        0,
+        "extraction followed the pre-existing symlink"
+    );
+}
+
+#[test]
+fn unsupported_compression_is_skipped() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"rubin", DT_REG);
+    builder.inode(&InodeSpec::compressed(
+        3,
+        COMPR_RUBINMIPS,
+        b"rawdata",
+        b"rawdata",
+    ));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 1);
+    assert!(!extraction.path("rubin").exists());
+}
+
+#[test]
+fn fifo_and_socket_entries_are_skipped() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"pipe", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"").with_mode(0o010_644));
+    builder.dirent(1, 1, 4, b"sock", DT_REG);
+    builder.inode(&InodeSpec::file(4, b"").with_mode(0o140_755));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 2);
+    assert!(!extraction.path("pipe").exists());
+    assert!(!extraction.path("sock").exists());
+}
+
+#[test]
+fn truncated_zlib_stream_is_skipped() {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(b"zlib compressed payload")
+        .expect("encode");
+    let full = encoder.finish().expect("finish");
+    let truncated = &full[..full.len() / 2];
+
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"zlib", DT_REG);
+    builder.inode(&InodeSpec::compressed(
+        3,
+        COMPR_ZLIB,
+        truncated,
+        b"zlib compressed payload",
+    ));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 1);
+    assert!(!extraction.path("zlib").exists());
 }
 
 #[test]

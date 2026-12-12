@@ -67,8 +67,10 @@ pub struct ExtractOptions {
     pub name_policy: NamePolicy,
 }
 
-const DEFAULT_MAX_FILE_SIZE: NonZeroU64 = NonZeroU64::new(1u64 << 30).unwrap();
-const DEFAULT_MAX_EXTENT_SIZE: NonZeroU64 = NonZeroU64::new(64u64 << 20).unwrap();
+/// Default maximum size of an in-memory reconstruction or output file.
+pub const DEFAULT_MAX_FILE_SIZE: NonZeroU64 = NonZeroU64::new(1u64 << 30).unwrap();
+/// Default maximum decompressed size of a single inode extent.
+pub const DEFAULT_MAX_EXTENT_SIZE: NonZeroU64 = NonZeroU64::new(64u64 << 20).unwrap();
 
 impl Default for ExtractOptions {
     fn default() -> Self {
@@ -119,11 +121,14 @@ enum EntryOutcome {
 /// The destination must not be concurrently writable by an untrusted actor:
 /// entries are checked by path before creation and metadata are applied, so a
 /// component swapped for a symlink mid-extraction could redirect an operation.
+/// When extraction aborts (strict CRC or a name-policy error), entries already
+/// written are left in place.
 ///
 /// # Errors
 ///
 /// Returns an error if the destination cannot be prepared. Per-entry failures
 /// are recorded in the report and do not abort the extraction.
+#[allow(clippy::too_many_lines)]
 pub fn extract<'a>(
     image: &[u8],
     index: &'a NodeIndex<'a>,
@@ -173,13 +178,21 @@ pub fn extract<'a>(
                     });
                 }
                 EntryKind::File => {
-                    extract_file(&target, image, &view, options)?;
+                    extract_file(&target, image, &view, options, &mut report.warnings)?;
                 }
                 EntryKind::Symlink => {
-                    extract_symlink(&target, image, &view, options)?;
+                    extract_symlink(&target, image, &view, options, &mut report.warnings)?;
                 }
                 EntryKind::CharDevice | EntryKind::BlockDevice => {
-                    extract_device(&target, image, &view, index.endian, entry.kind, options)?;
+                    extract_device(
+                        &target,
+                        image,
+                        &view,
+                        index.endian,
+                        entry.kind,
+                        options,
+                        &mut report.warnings,
+                    )?;
                 }
                 EntryKind::Fifo | EntryKind::Socket | EntryKind::Unknown => {
                     debug!(
@@ -499,6 +512,7 @@ fn extract_file(
     image: &[u8],
     view: &InodeView<'_>,
     options: &ExtractOptions,
+    warnings: &mut usize,
 ) -> Result<()> {
     if let Ok(_meta) = fs::symlink_metadata(target) {
         if !options.force {
@@ -507,10 +521,15 @@ fn extract_file(
         remove_existing(target)?;
     }
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)?;
+    let mut builder = OpenOptions::new();
+    builder.write(true).create_new(true);
+    // Start owner-only; the image mode is applied after writing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        builder.mode(0o600);
+    }
+    let mut file = builder.open(target)?;
 
     if let Err(err) = write_inode_to_file(
         &mut file,
@@ -534,6 +553,7 @@ fn extract_file(
         options,
     ) {
         warn!("failed to apply metadata to {}: {err}", target.display());
+        *warnings += 1;
     }
 
     Ok(())
@@ -552,7 +572,7 @@ fn special_payload_size(view: &InodeView<'_>, prefer_isize: bool) -> u64 {
     view.nodes
         .iter()
         .filter(|node| node.dsize > 0)
-        .max_by_key(|node| (node.version, node.offset))
+        .max_by_key(|node| (node.version, node.image_offset))
         .map_or(0, |node| u64::from(node.dsize))
 }
 
@@ -561,6 +581,7 @@ fn extract_symlink(
     image: &[u8],
     view: &InodeView<'_>,
     options: &ExtractOptions,
+    warnings: &mut usize,
 ) -> Result<()> {
     const MAX_SYMLINK_TARGET: u64 = 4096;
 
@@ -593,6 +614,7 @@ fn extract_symlink(
         let times = file_times(view.latest.atime, view.latest.mtime);
         if let Err(err) = std::fs::set_times_nofollow(target, times) {
             warn!("failed to set symlink times on {}: {err}", target.display());
+            *warnings += 1;
         }
     }
 
@@ -648,6 +670,7 @@ fn extract_device(
     endian: crate::structures::Endianness,
     kind: EntryKind,
     options: &ExtractOptions,
+    warnings: &mut usize,
 ) -> Result<()> {
     use rustix::fs::{CWD, FileType, Mode, makedev, mknodat};
 
@@ -705,6 +728,7 @@ fn extract_device(
         options,
     ) {
         warn!("failed to apply metadata to {}: {err}", target.display());
+        *warnings += 1;
     }
 
     Ok(())
@@ -728,6 +752,7 @@ fn extract_device(
     _endian: crate::structures::Endianness,
     _kind: EntryKind,
     _options: &ExtractOptions,
+    _warnings: &mut usize,
 ) -> Result<()> {
     Err(Error::UnsupportedPlatform("device nodes".into()))
 }
@@ -798,12 +823,17 @@ fn file_times(atime: u32, mtime: u32) -> std::fs::FileTimes {
         .set_modified(mtime)
 }
 
-/// Format path components as a lossy, `/`-joined string.
+/// Format path components as a lossy, `/`-joined string with control
+/// characters escaped, suitable for display.
 #[must_use]
 pub fn format_path(components: &[&[u8]]) -> String {
     components
         .iter()
-        .map(|component| String::from_utf8_lossy(component))
+        .map(|component| {
+            String::from_utf8_lossy(component)
+                .escape_debug()
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -833,6 +863,7 @@ mod tests {
             data_crc: 0,
             node_crc_ok: true,
             data_range: 0..0,
+            image_offset: u64::from(version),
         }
     }
 
