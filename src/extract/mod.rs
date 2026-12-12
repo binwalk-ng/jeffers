@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use log::{debug, warn};
@@ -10,12 +11,13 @@ use log::{debug, warn};
 use crate::error::{Error, Result};
 use crate::fs::inode::{InodeView, read_inode_data, write_inode_to_file};
 use crate::fs::tree::{EntryKind, TreeStats, build_tree};
-use crate::scan::{NodeIndex, ScanStats};
+use crate::scan::{CrcPolicy, NodeIndex, ScanStats};
 
 /// How to handle names that are invalid on the destination platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NamePolicy {
-    /// Sanitize the name and continue.
+    /// Make the name safe where possible and continue; skip entries whose
+    /// names cannot be made safe (such as `.` or `..`).
     #[default]
     Sanitize,
     /// Skip the entry.
@@ -24,43 +26,58 @@ pub enum NamePolicy {
     Error,
 }
 
+/// Metadata restoration options.
+#[derive(Debug, Clone, Copy)]
+pub struct MetadataOptions {
+    /// Restore Unix mode bits.
+    pub mode: bool,
+    /// Restore access and modification times.
+    pub times: bool,
+    /// Restore owner and group IDs where permitted.
+    pub owner: bool,
+}
+
+impl Default for MetadataOptions {
+    fn default() -> Self {
+        Self {
+            mode: true,
+            times: true,
+            owner: false,
+        }
+    }
+}
+
 /// Extraction options.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct ExtractOptions {
     /// Overwrite existing outputs.
     pub force: bool,
-    /// Treat CRC mismatches as fatal.
-    pub strict_crc: bool,
-    /// Skip non-header CRC verification.
-    pub ignore_crc: bool,
-    /// Restore Unix mode bits.
-    pub preserve_mode: bool,
-    /// Restore access and modification times.
-    pub preserve_times: bool,
-    /// Restore owner and group IDs where permitted.
-    pub preserve_owner: bool,
-    /// Maximum size of an in-memory reconstruction or output file. Zero means
-    /// no limit.
-    pub max_file_size: u64,
+    /// CRC verification policy.
+    pub crc_policy: CrcPolicy,
+    /// Metadata restoration.
+    pub metadata: MetadataOptions,
+    /// Maximum size of an in-memory reconstruction or output file. `None`
+    /// means no limit.
+    pub max_file_size: Option<NonZeroU64>,
     /// Maximum decompressed size of a single inode extent. This bounds memory
-    /// use independently of the reconstructed file size. Zero means no limit.
-    pub max_extent_size: u64,
+    /// use independently of the reconstructed file size. `None` means no
+    /// limit.
+    pub max_extent_size: Option<NonZeroU64>,
     /// Behaviour for names that cannot be represented on the host.
     pub name_policy: NamePolicy,
 }
+
+const DEFAULT_MAX_FILE_SIZE: NonZeroU64 = NonZeroU64::new(1u64 << 30).unwrap();
+const DEFAULT_MAX_EXTENT_SIZE: NonZeroU64 = NonZeroU64::new(64u64 << 20).unwrap();
 
 impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
             force: false,
-            strict_crc: false,
-            ignore_crc: false,
-            preserve_mode: true,
-            preserve_times: true,
-            preserve_owner: false,
-            max_file_size: 1u64 << 30,
-            max_extent_size: 64u64 << 20,
+            crc_policy: CrcPolicy::default(),
+            metadata: MetadataOptions::default(),
+            max_file_size: Some(DEFAULT_MAX_FILE_SIZE),
+            max_extent_size: Some(DEFAULT_MAX_EXTENT_SIZE),
             name_policy: NamePolicy::default(),
         }
     }
@@ -98,6 +115,10 @@ enum EntryOutcome {
 }
 
 /// Extract an indexed JFFS2 image into `dest`.
+///
+/// The destination must not be concurrently writable by an untrusted actor:
+/// entries are checked by path before creation and metadata are applied, so a
+/// component swapped for a symlink mid-extraction could redirect an operation.
 ///
 /// # Errors
 ///
@@ -181,7 +202,9 @@ pub fn extract(
                 report.skipped += 1;
             }
             Err(err) => {
-                if options.strict_crc && matches!(err, Error::CrcMismatch { .. }) {
+                if options.crc_policy == CrcPolicy::Strict
+                    && matches!(err, Error::CrcMismatch { .. })
+                {
                     return Err(err);
                 }
                 warn!("{}: {err}", format_path(&entry.path));
@@ -215,11 +238,7 @@ pub fn extract(
 }
 
 fn prepare_destination(dest: &Path, force: bool) -> Result<PathBuf> {
-    let dest = if dest.is_absolute() {
-        dest.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(dest)
-    };
+    let dest = std::path::absolute(dest)?;
 
     match fs::symlink_metadata(&dest) {
         Ok(meta) => {
@@ -243,8 +262,10 @@ fn prepare_destination(dest: &Path, force: bool) -> Result<PathBuf> {
 fn remove_existing(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
+            // `remove_dir` refuses non-empty directories, so forcing an
+            // overwrite can never wipe a directory tree.
             if meta.is_dir() && !meta.file_type().is_symlink() {
-                fs::remove_dir_all(path)?;
+                fs::remove_dir(path)?;
             } else {
                 fs::remove_file(path)?;
             }
@@ -280,6 +301,13 @@ fn component_to_os(component: &[u8], policy: NamePolicy) -> Result<Option<OsStri
     {
         if component.contains(&b'\\') {
             return invalid_name(component, policy);
+        }
+        if std::str::from_utf8(component).is_err() {
+            match policy {
+                NamePolicy::Skip => return Ok(None),
+                NamePolicy::Error => return invalid_name(component, policy),
+                NamePolicy::Sanitize => {}
+            }
         }
         windows_component(component, policy)
     }
@@ -545,6 +573,11 @@ fn extract_symlink(
     }
 
     let data = read_inode_data(image, view.nodes, size, options)?;
+    if data.contains(&0) {
+        return Err(Error::InvalidImage(
+            "symlink target contains a NUL byte".into(),
+        ));
+    }
 
     if let Ok(_meta) = fs::symlink_metadata(target) {
         if !options.force {
@@ -556,7 +589,7 @@ fn extract_symlink(
     let link_target = link_target_os(&data);
     create_symlink(&link_target, target)?;
 
-    if options.preserve_times {
+    if options.metadata.times {
         let times = file_times(view.latest.atime, view.latest.mtime);
         if let Err(err) = std::fs::set_times_nofollow(target, times) {
             warn!("failed to set symlink times on {}: {err}", target.display());
@@ -620,7 +653,7 @@ fn extract_device(
 
     use crate::node::decode_device;
 
-    const MAX_DEVICE_PAYLOAD: u64 = 8;
+    const MAX_DEVICE_PAYLOAD: u64 = 4;
 
     let size = special_payload_size(view, false);
     if size > MAX_DEVICE_PAYLOAD {
@@ -650,7 +683,8 @@ fn extract_device(
             )));
         }
     };
-    let mode_bits = u16::try_from(view.latest.mode & 0o7777).unwrap_or(0);
+    // The mask keeps the value within `u16` range.
+    let mode_bits = (view.latest.mode & 0o7777) as u16;
     let mode = Mode::from_bits_truncate(mode_bits.into());
     mknodat(
         CWD,
@@ -710,14 +744,15 @@ fn apply_metadata(
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    if options.preserve_mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))?;
-    }
-
-    if options.preserve_owner
+    // Chown first: it clears setuid/setgid bits, so chmod must come after.
+    if options.metadata.owner
         && let Err(err) = std::os::unix::fs::chown(path, Some(u32::from(uid)), Some(u32::from(gid)))
     {
         warn!("failed to chown {}: {err}", path.display());
+    }
+
+    if options.metadata.mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))?;
     }
 
     set_times(path, atime, mtime, options)?;
@@ -734,7 +769,7 @@ fn apply_metadata(
     mtime: u32,
     options: &ExtractOptions,
 ) -> Result<()> {
-    if options.preserve_mode {
+    if options.metadata.mode {
         let metadata = fs::metadata(path)?;
         let mut permissions = metadata.permissions();
         permissions.set_readonly(mode & 0o222 == 0);
@@ -746,7 +781,7 @@ fn apply_metadata(
 }
 
 fn set_times(path: &Path, atime: u32, mtime: u32, options: &ExtractOptions) -> Result<()> {
-    if !options.preserve_times {
+    if !options.metadata.times {
         return Ok(());
     }
     std::fs::set_times(path, file_times(atime, mtime))?;
@@ -763,7 +798,9 @@ fn file_times(atime: u32, mtime: u32) -> std::fs::FileTimes {
         .set_modified(mtime)
 }
 
-pub(crate) fn format_path(components: &[Vec<u8>]) -> String {
+/// Format path components as a lossy, `/`-joined string.
+#[must_use]
+pub fn format_path(components: &[Vec<u8>]) -> String {
     components
         .iter()
         .map(|component| String::from_utf8_lossy(component))

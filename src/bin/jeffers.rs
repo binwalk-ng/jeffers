@@ -1,5 +1,6 @@
 //! Command-line interface.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -7,12 +8,12 @@ use anyhow::{Context, Result};
 use clap::{ArgAction, Parser, ValueEnum};
 use env_logger::Env;
 
-use crate::error::Error;
-use crate::extract::{ExtractOptions, NamePolicy, extract};
-use crate::fs::build_tree;
-use crate::image::Image;
-use crate::scan::{ScanOptions, detect_endian, scan_with_options};
-use crate::structures::Endianness;
+use jeffers::error::Error;
+use jeffers::extract::{ExtractOptions, MetadataOptions, NamePolicy, extract};
+use jeffers::fs::build_tree;
+use jeffers::image::Image;
+use jeffers::scan::{CrcPolicy, ScanOptions, detect_endian, scan_with_options};
+use jeffers::structures::Endianness;
 
 /// JFFS2 byte-order selection.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -86,14 +87,15 @@ pub struct Cli {
     pub endian: EndianChoice,
 
     /// Treat node and payload CRC mismatches as fatal.
-    #[arg(long = "strict-crc")]
+    #[arg(long = "strict-crc", conflicts_with = "ignore_crc")]
     pub strict_crc: bool,
 
     /// Skip node and payload CRC checks. Header CRCs are still verified.
     #[arg(long = "ignore-crc")]
     pub ignore_crc: bool,
 
-    /// List entries without extracting them.
+    /// List entries without extracting them. The list is printed even with
+    /// --quiet.
     #[arg(long = "list")]
     pub list: bool,
 
@@ -126,8 +128,19 @@ pub struct Cli {
     pub name_policy: NamePolicyChoice,
 }
 
-/// Run the command-line application.
-pub fn main() -> ExitCode {
+impl Cli {
+    const fn crc_policy(&self) -> CrcPolicy {
+        if self.strict_crc {
+            CrcPolicy::Strict
+        } else if self.ignore_crc {
+            CrcPolicy::Ignore
+        } else {
+            CrcPolicy::Lenient
+        }
+    }
+}
+
+fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(&cli);
 
@@ -176,8 +189,7 @@ pub fn run(cli: &Cli) -> Result<()> {
         &image,
         endian,
         ScanOptions {
-            strict_crc: cli.strict_crc,
-            ignore_crc: cli.ignore_crc,
+            crc_policy: cli.crc_policy(),
         },
     )
     .context("failed to scan image")?;
@@ -191,7 +203,7 @@ pub fn run(cli: &Cli) -> Result<()> {
     if cli.list {
         let tree = build_tree(&index);
         for entry in &tree.entries {
-            println!("{}", crate::extract::format_path(&entry.path));
+            println!("{}", jeffers::extract::format_path(&entry.path));
         }
         return Ok(());
     }
@@ -209,13 +221,14 @@ pub fn run(cli: &Cli) -> Result<()> {
 
     let options = ExtractOptions {
         force: cli.force,
-        strict_crc: cli.strict_crc,
-        ignore_crc: cli.ignore_crc,
-        preserve_mode: !cli.no_preserve_mode,
-        preserve_times: !cli.no_preserve_times,
-        preserve_owner: cli.preserve_owner,
-        max_file_size: cli.max_file_size,
-        max_extent_size: cli.max_extent_size,
+        crc_policy: cli.crc_policy(),
+        metadata: MetadataOptions {
+            mode: !cli.no_preserve_mode,
+            times: !cli.no_preserve_times,
+            owner: cli.preserve_owner,
+        },
+        max_file_size: NonZeroU64::new(cli.max_file_size),
+        max_extent_size: NonZeroU64::new(cli.max_extent_size),
         name_policy: cli.name_policy.into(),
     };
 

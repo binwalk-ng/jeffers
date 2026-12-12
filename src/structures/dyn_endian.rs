@@ -26,7 +26,6 @@ macro_rules! dyn_endian_ty {
         impl $name {
             /// Encode `value` in `endianness` byte order.
             #[inline]
-            #[allow(unused)]
             #[must_use]
             $vis const fn new(value: $underlying, endianness: Endianness) -> Self {
                 match endianness {
@@ -37,7 +36,6 @@ macro_rules! dyn_endian_ty {
 
             /// Decode the value in `endianness` byte order.
             #[inline]
-            #[allow(unused)]
             #[must_use]
             $vis const fn get(&self, endianness: Endianness) -> $underlying {
                 match endianness {

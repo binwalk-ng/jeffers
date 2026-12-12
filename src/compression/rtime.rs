@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 
 /// Decompress an RTIME stream into exactly `destlen` bytes.
 pub fn decompress(data: &[u8], destlen: usize) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; destlen];
+    let mut out = super::zeroed_buffer(destlen)?;
     if destlen == 0 {
         return Ok(out);
     }

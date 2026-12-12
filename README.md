@@ -52,7 +52,9 @@ jeffers filesystem.img -d outdir
 
 `--max-file-size` bounds reconstructed files and in-memory buffers;
 `--max-extent-size` bounds per-node decompression independently of file size.
-Both accept `0` to disable the limit.
+Both accept `0` to disable the limit. Keep both limits enabled for
+untrusted images; disabling them lets a crafted image force very large
+allocations. `--list` prints entries even with `--quiet`.
 
 ## Differences from Jefferson
 
@@ -69,12 +71,16 @@ The differences below are intentional:
 | `--force` | Only bypasses the "destination exists" check; existing entries are kept. | Existing files, symlinks, and device nodes at extraction targets are replaced. |
 | Symlink/device versions | Oldest inode version's payload. | Newest inode version's payload. |
 | Timestamps and directory modes | Not restored; only regular-file modes are changed. | Restored by default (`--no-preserve-times`, `--no-preserve-mode` to disable). |
-| Console output | `dumping fs to …`, inode count then dirent count, then `writing S_IS…`. | `endianness:` line, dirent count first, final summary; `-v` maps to log levels. |
-| CRC checks | Only header CRCs gate node acceptance; data CRC is checked but not fatal. | Node, name, and data CRCs checked; `--strict-crc` fails; `--ignore-crc` skips non-header checks. |
-| Unsupported compression | Writes raw compressed bytes as file content. | Skips the entry with a warning. |
-| Unknown node types | Silently ignored; its `Unknown node type` branch is unreachable. | Counted silently. |
-| Byte order | First two bytes, then big-endian. | Probes up to 1 MiB of node headers. |
+| Console output | `dumping fs to …`, inode count then dirent count, then `writing S_IS…`. | `endianness:` line, dirent count first, final summary; `-v` maps to log levels. Counts are node totals (Jefferson's are distinct inode numbers). |
+| CRC checks | Only header CRCs gate node acceptance; the data CRC (over the stored, compressed bytes) is checked but not fatal. | Node, name, and data (decompressed) CRCs checked; `--strict-crc` fails; `--ignore-crc` skips non-header checks. |
+| Unsupported compression / decompression failure | Writes raw compressed bytes as file content; on a decode error, writes a zero-filled extent. | Skips the entry with a warning. |
+| Unknown node types | Silently ignored, except a stray `Unknown node type` print for nodetype `0xC000`. | Counted silently. |
+| Byte order | First two bytes, then big-endian. | Probes up to 1 MiB of node headers; finds both magics anywhere in the image. |
 | Non-UTF-8 names | Decode error. | Preserved on Unix; sanitized on Windows. |
+| Deletion dirents | Keyed by inode only, so a deletion (`ino == 0`) does not suppress the original entry; the file is still extracted. | `ino == 0` deletion dirents remove the named entry. |
+| Truncation | Writes every extent without sizing to `isize`, leaving stale tail bytes and missing holes. | Sizes output to the newest `isize`, truncating stale tails and padding holes. |
+| Replaced names | Keeps both dirents; whichever is written first wins (scan order). | Newest dirent for `(parent, name)` wins. |
+| No valid nodes | Prints zero counts and exits 0. | Fails with an error (exit 1). |
 | Extra flags | — | `--endian`, `--strict-crc`, `--ignore-crc`, `--list`, `--dry-run`, `--name-policy`, `--max-file-size`, `--max-extent-size`, `--preserve-owner`. |
 
 ## Platform support

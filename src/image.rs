@@ -1,6 +1,7 @@
 //! Input image handling.
 
 use std::fs::File;
+use std::io::Read;
 use std::ops::Deref;
 use std::path::Path;
 
@@ -36,11 +37,10 @@ impl Image {
     ///
     /// Returns an error if the file cannot be read or is empty.
     pub fn open(path: &Path) -> Result<Self> {
-        if std::fs::metadata(path)?.len() == 0 {
+        let file = File::open(path)?;
+        if file.metadata()?.len() == 0 {
             return Err(Error::EmptyImage);
         }
-
-        let file = File::open(path)?;
 
         // Memory mapping is unsafe because the backing file could be mutated or
         // truncated while it is mapped. We treat the input as an immutable
@@ -48,9 +48,15 @@ impl Image {
         #[allow(unsafe_code)]
         let mapped = unsafe { Mmap::map(&file) };
 
-        let data = match mapped {
-            Ok(map) => ImageData::Mapped(map),
-            Err(_) => ImageData::Owned(std::fs::read(path)?),
+        let data = if let Ok(map) = mapped {
+            ImageData::Mapped(map)
+        } else {
+            let mut buf = Vec::new();
+            (&file).read_to_end(&mut buf)?;
+            if buf.is_empty() {
+                return Err(Error::EmptyImage);
+            }
+            ImageData::Owned(buf)
         };
 
         Ok(Self { data })

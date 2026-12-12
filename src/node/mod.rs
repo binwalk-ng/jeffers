@@ -53,6 +53,8 @@ pub struct NodeHeader {
     pub totlen: u32,
     /// Header CRC.
     pub hdr_crc: u32,
+    /// Whether the header CRC matched the header bytes it was parsed from.
+    pub hdr_crc_ok: bool,
 }
 
 impl NodeHeader {
@@ -60,19 +62,15 @@ impl NodeHeader {
     #[must_use]
     pub fn parse(bytes: &[u8], endian: Endianness) -> Option<Self> {
         let (raw, _) = RawNodeHeader::ref_from_prefix(bytes).ok()?;
+        let hdr_crc = raw.hdr_crc.get(endian);
+        let crc_len = std::mem::offset_of!(RawNodeHeader, hdr_crc);
         Some(Self {
             magic: raw.magic.get(endian),
             nodetype: raw.nodetype.get(endian),
             totlen: raw.totlen.get(endian),
-            hdr_crc: raw.hdr_crc.get(endian),
+            hdr_crc,
+            hdr_crc_ok: bytes.len() >= crc_len && mtd_crc(&bytes[..crc_len]) == hdr_crc,
         })
-    }
-
-    /// Whether the header CRC is correct.
-    #[must_use]
-    pub fn hdr_crc_ok(&self, bytes: &[u8]) -> bool {
-        let crc_len = std::mem::offset_of!(RawNodeHeader, hdr_crc);
-        bytes.len() >= crc_len && mtd_crc(&bytes[..crc_len]) == self.hdr_crc
     }
 
     /// Whether the magic is a known JFFS2 magic value.
@@ -84,6 +82,7 @@ impl NodeHeader {
 
 /// A recognised JFFS2 node type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NodeType {
     /// Directory entry.
     Dirent,

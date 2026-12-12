@@ -34,6 +34,10 @@ pub struct InodeSpec<'a> {
     pub version: u32,
     /// Unix mode.
     pub mode: u32,
+    /// Owner user ID.
+    pub uid: u16,
+    /// Owner group ID.
+    pub gid: u16,
     /// File size.
     pub isize: u32,
     /// Offset of this extent within the file.
@@ -56,6 +60,8 @@ impl<'a> InodeSpec<'a> {
             ino,
             version: 1,
             mode: 0o040_755,
+            uid: 0,
+            gid: 0,
             isize: 0,
             offset: 0,
             compr: COMPR_NONE,
@@ -73,6 +79,8 @@ impl<'a> InodeSpec<'a> {
             ino,
             version: 1,
             mode: 0o100_644,
+            uid: 0,
+            gid: 0,
             isize: len,
             offset: 0,
             compr: COMPR_NONE,
@@ -90,6 +98,8 @@ impl<'a> InodeSpec<'a> {
             ino,
             version: 1,
             mode: 0o120_777,
+            uid: 0,
+            gid: 0,
             isize: len,
             offset: 0,
             compr: COMPR_NONE,
@@ -106,6 +116,8 @@ impl<'a> InodeSpec<'a> {
             ino,
             version: 1,
             mode: 0o100_644,
+            uid: 0,
+            gid: 0,
             isize: len,
             offset: 0,
             compr: COMPR_ZERO,
@@ -123,6 +135,8 @@ impl<'a> InodeSpec<'a> {
             ino,
             version: 1,
             mode: 0o100_644,
+            uid: 0,
+            gid: 0,
             isize: len,
             offset: 0,
             compr,
@@ -261,6 +275,8 @@ impl ImageBuilder {
         node.ino = self.u32(spec.ino);
         node.version = self.u32(spec.version);
         node.mode = self.u32(spec.mode);
+        node.uid = self.u16(spec.uid);
+        node.gid = self.u16(spec.gid);
         node.isize = self.u32(spec.isize);
         node.offset = self.u32(spec.offset);
         node.csize = self.u32(u32::try_from(spec.payload.len()).expect("payload is small"));
@@ -328,5 +344,5 @@ impl ImageBuilder {
 
 /// Round a node length up to the JFFS2 4-byte boundary.
 fn pad4(len: usize) -> usize {
-    (len + 3) & !3
+    len.next_multiple_of(4)
 }

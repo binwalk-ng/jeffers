@@ -30,6 +30,16 @@ pub const COMPR_LZMA: u8 = 0x08;
 /// LZMA compression with a properties/dictionary header but no size.
 pub const COMPR_LZMA_NO_SIZE: u8 = 0x15;
 
+pub(crate) fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| Error::AllocationFailed {
+            size: u64::try_from(len).unwrap_or(u64::MAX),
+        })?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
 /// Decompress a node payload into exactly `dsize` bytes.
 ///
 /// # Errors
@@ -39,7 +49,7 @@ pub const COMPR_LZMA_NO_SIZE: u8 = 0x15;
 pub fn decompress(algorithm: u8, data: &[u8], dsize: usize) -> Result<Vec<u8>> {
     let output = match algorithm {
         COMPR_NONE | COMPR_COPY => data.to_vec(),
-        COMPR_ZERO => vec![0; dsize],
+        COMPR_ZERO => zeroed_buffer(dsize)?,
         COMPR_ZLIB => {
             let mut decoder = ZlibDecoder::new(data);
             let mut out = Vec::with_capacity(dsize.min(1 << 20));
@@ -55,7 +65,7 @@ pub fn decompress(algorithm: u8, data: &[u8], dsize: usize) -> Result<Vec<u8>> {
         }
         COMPR_RTIME => rtime::decompress(data, dsize)?,
         COMPR_LZO => {
-            let mut out = vec![0; dsize];
+            let mut out = zeroed_buffer(dsize)?;
             let written = lzo::decompress_into(data, &mut out)
                 .map_err(|err| Error::Decompression(format!("lzo: {err:?}")))?;
             if written != dsize {

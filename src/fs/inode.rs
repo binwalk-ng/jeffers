@@ -10,6 +10,7 @@ use crate::compression;
 use crate::error::{Error, Result};
 use crate::extract::ExtractOptions;
 use crate::node::Inode;
+use crate::scan::CrcPolicy;
 
 /// The newest metadata for an inode plus all of its data extents.
 #[derive(Debug, Clone, Copy)]
@@ -44,26 +45,15 @@ pub fn read_inode_data(
     options: &ExtractOptions,
 ) -> Result<Vec<u8>> {
     check_size(size, options)?;
-    let stale = stale_extents(nodes, size);
+    let total = size;
     let size = usize::try_from(size).map_err(|_| Error::AllocationFailed { size })?;
     let mut out = Vec::new();
     out.try_reserve_exact(size)
         .map_err(|_| Error::AllocationFailed { size: size as u64 })?;
     out.resize(size, 0);
 
-    for (index, node) in nodes.iter().enumerate() {
-        if node.dsize == 0 || stale[index] {
-            continue;
-        }
-        let start = node.offset as usize;
-        // Extents that begin at or beyond the reconstructed size cannot
-        // contribute any bytes. They are typically stale versions left behind
-        // by a truncation, so skipping them (including their data CRC) is
-        // intentional.
-        if start >= out.len() {
-            continue;
-        }
-        let needed = out.len() - start;
+    for (node, start, needed) in live_extents(nodes, total) {
+        let start = usize::try_from(start).map_err(|_| Error::AllocationFailed { size: total })?;
         let data = node_data(image, node, needed, options)?;
         let count = data.len().min(needed);
         out[start..start + count].copy_from_slice(&data[..count]);
@@ -86,27 +76,9 @@ pub fn write_inode_to_file(
     options: &ExtractOptions,
 ) -> Result<()> {
     check_size(size, options)?;
-    let stale = stale_extents(nodes, size);
     file.set_len(size)?;
 
-    for (index, node) in nodes.iter().enumerate() {
-        if node.dsize == 0 || stale[index] {
-            continue;
-        }
-        let start = u64::from(node.offset);
-        // See `read_inode_data`: extents past the current file size are stale
-        // and cannot contribute data.
-        if start >= size {
-            continue;
-        }
-
-        let remaining = size - start;
-        let needed = usize::try_from(remaining.min(u64::from(node.dsize)))
-            .map_err(|_| Error::InvalidImage("extent size does not fit in usize".into()))?;
-        if needed == 0 {
-            continue;
-        }
-
+    for (node, start, needed) in live_extents(nodes, size) {
         let data = node_data(image, node, needed, options)?;
         let count = needed.min(data.len());
 
@@ -118,11 +90,35 @@ pub fn write_inode_to_file(
     Ok(())
 }
 
+/// Extents that contribute bytes: not fully overwritten by a newer extent and
+/// starting before `size`. Yields each node with its start offset and the
+/// number of bytes the caller can use.
+fn live_extents(nodes: &[Inode], size: u64) -> Vec<(&Inode, u64, usize)> {
+    let stale = stale_extents(nodes, size);
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            if node.dsize == 0 || stale[index] {
+                return None;
+            }
+            let start = u64::from(node.offset);
+            if start >= size {
+                return None;
+            }
+            let needed = usize::try_from((size - start).min(u64::from(node.dsize))).ok()?;
+            (needed > 0).then_some((node, start, needed))
+        })
+        .collect()
+}
+
 const fn check_size(size: u64, options: &ExtractOptions) -> Result<()> {
-    if options.max_file_size > 0 && size > options.max_file_size {
+    if let Some(limit) = options.max_file_size
+        && size > limit.get()
+    {
         return Err(Error::LimitExceeded {
             value: size,
-            limit: options.max_file_size,
+            limit: limit.get(),
         });
     }
     Ok(())
@@ -226,7 +222,7 @@ fn node_data(
 
     let dsize = node.dsize as usize;
     let data = if node.compr == compression::COMPR_ZERO {
-        vec![0; needed.min(dsize)]
+        compression::zeroed_buffer(needed.min(dsize))?
     } else {
         let compressed = image
             .get(node.data_range.clone())
@@ -243,17 +239,19 @@ fn node_data(
 
 const fn check_extent_size(node: &Inode, options: &ExtractOptions) -> Result<()> {
     let dsize = node.dsize as u64;
-    if options.max_extent_size > 0 && dsize > options.max_extent_size {
+    if let Some(limit) = options.max_extent_size
+        && dsize > limit.get()
+    {
         return Err(Error::LimitExceeded {
             value: dsize,
-            limit: options.max_extent_size,
+            limit: limit.get(),
         });
     }
     Ok(())
 }
 
 fn verify_data_crc(node: &Inode, data: &[u8], options: &ExtractOptions) -> Result<()> {
-    if options.ignore_crc {
+    if options.crc_policy == CrcPolicy::Ignore {
         return Ok(());
     }
 
@@ -264,7 +262,7 @@ fn verify_data_crc(node: &Inode, data: &[u8], options: &ExtractOptions) -> Resul
         return Ok(());
     }
 
-    if options.strict_crc {
+    if options.crc_policy == CrcPolicy::Strict {
         return Err(Error::CrcMismatch {
             offset: node.data_range.start as u64,
             reason: format!(
@@ -279,4 +277,97 @@ fn verify_data_crc(node: &Inode, data: &[u8], options: &ExtractOptions) -> Resul
         node.ino, node.offset
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(version: u32, offset: u32, dsize: u32) -> Inode {
+        Inode {
+            ino: 1,
+            version,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            isize: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+            offset,
+            csize: dsize,
+            dsize,
+            compr: 0,
+            usercompr: 0,
+            flags: 0,
+            data_crc: 0,
+            node_crc_ok: true,
+            data_range: 0..0,
+        }
+    }
+
+    fn naive_stale(nodes: &[Inode], size: u64) -> Vec<bool> {
+        let mut order: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dsize > 0).collect();
+        order.sort_by_key(|&i| (nodes[i].version, nodes[i].offset));
+        let rank: std::collections::HashMap<usize, usize> =
+            order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
+
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                if node.dsize == 0 {
+                    return false;
+                }
+                let start = u64::from(node.offset);
+                let end = start.saturating_add(u64::from(node.dsize)).min(size);
+                if start >= end {
+                    return true;
+                }
+                let my_rank = rank[&i];
+                (start..end).all(|byte| {
+                    nodes.iter().enumerate().any(|(j, other)| {
+                        rank.get(&j).is_some_and(|&r| r > my_rank) && {
+                            let other_start = u64::from(other.offset);
+                            let other_end =
+                                other_start.saturating_add(u64::from(other.dsize)).min(size);
+                            other_start <= byte && byte < other_end
+                        }
+                    })
+                })
+            })
+            .collect()
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u32) -> u32 {
+            u32::try_from(self.next() % u64::from(bound)).expect("value within bound")
+        }
+    }
+
+    #[test]
+    fn stale_extents_match_naive_coverage_model() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..300 {
+            let count = usize::try_from(rng.below(9)).expect("small count");
+            let nodes: Vec<Inode> = (0..count)
+                .map(|_| node(rng.below(4), rng.below(20), rng.below(12)))
+                .collect();
+            let size = u64::from(rng.below(24));
+            assert_eq!(
+                stale_extents(&nodes, size),
+                naive_stale(&nodes, size),
+                "nodes={nodes:?} size={size}"
+            );
+        }
+    }
 }

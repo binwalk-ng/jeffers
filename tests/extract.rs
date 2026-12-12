@@ -4,11 +4,14 @@ mod common;
 
 use std::fs;
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use jeffers::compression::{COMPR_LZMA, COMPR_LZMA_NO_SIZE, COMPR_LZO, COMPR_RTIME, COMPR_ZLIB};
+use jeffers::node::NODETYPE_INODE;
+use jeffers::scan::{CrcPolicy, ScanOptions, scan_with_options};
 use jeffers::structures::Endianness;
 use jeffers::{ExtractOptions, ExtractReport, NamePolicy, detect_endian, extract, scan};
 use tempfile::TempDir;
@@ -217,7 +220,7 @@ fn caps_extent_size_independently_of_file_size() {
     let extraction = run(
         &builder.finish(),
         &ExtractOptions {
-            max_extent_size: 1024,
+            max_extent_size: NonZeroU64::new(1024),
             ..ExtractOptions::default()
         },
     );
@@ -391,7 +394,7 @@ fn strict_crc_rejects_corrupt_extents() {
         &index,
         &temp.path().join("out"),
         &ExtractOptions {
-            strict_crc: true,
+            crc_policy: CrcPolicy::Strict,
             ..ExtractOptions::default()
         },
     )
@@ -414,7 +417,7 @@ fn strict_crc_ignores_fully_overwritten_extents() {
     let extraction = run(
         &builder.finish(),
         &ExtractOptions {
-            strict_crc: true,
+            crc_policy: CrcPolicy::Strict,
             ..ExtractOptions::default()
         },
     );
@@ -519,4 +522,205 @@ fn scans_reference_images_with_mtd_crc() {
             std::path::Path::new("target")
         );
     }
+}
+
+#[test]
+fn force_does_not_delete_existing_directory_trees() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_file(1, b"hello.txt", 3, b"hello world");
+    builder.add_symlink(1, b"link", 4, b"hello.txt");
+    let image = builder.finish();
+
+    let index = scan(&image, detect_endian(&image)).expect("scan succeeds");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dest = temp.path().join("out");
+    fs::create_dir_all(dest.join("hello.txt")).expect("hello.txt dir");
+    fs::write(dest.join("hello.txt").join("precious.txt"), b"keep me").expect("precious");
+    fs::create_dir_all(dest.join("link")).expect("link dir");
+    fs::write(dest.join("link").join("precious.txt"), b"keep me too").expect("precious");
+
+    let report = extract(
+        &image,
+        &index,
+        &dest,
+        &ExtractOptions {
+            force: true,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect("extract succeeds");
+
+    assert!(report.skipped >= 2, "collisions should be skipped");
+    assert!(dest.join("hello.txt").is_dir());
+    assert_eq!(
+        fs::read(dest.join("hello.txt").join("precious.txt")).expect("precious"),
+        b"keep me"
+    );
+    assert!(dest.join("link").is_dir());
+    assert_eq!(
+        fs::read(dest.join("link").join("precious.txt")).expect("precious"),
+        b"keep me too"
+    );
+}
+
+#[test]
+fn header_crc_policy_is_honored() {
+    let mut builder = base_image(Endianness::Little);
+    builder.raw_header(NODETYPE_INODE, 12, true);
+    builder.add_file(1, b"file", 3, b"data");
+    let image = builder.finish();
+
+    let strict = scan_with_options(
+        &image,
+        Endianness::Little,
+        ScanOptions {
+            crc_policy: CrcPolicy::Strict,
+        },
+    );
+    assert!(matches!(strict, Err(jeffers::Error::CrcMismatch { .. })));
+
+    for policy in [CrcPolicy::Lenient, CrcPolicy::Ignore] {
+        let index = scan_with_options(
+            &image,
+            Endianness::Little,
+            ScanOptions { crc_policy: policy },
+        )
+        .expect("scan succeeds");
+        assert_eq!(index.stats.header_crc_failures, 1);
+        assert_eq!(index.stats.nodes, 3);
+    }
+}
+
+#[test]
+fn detect_endian_handles_garbage_and_probe_limits() {
+    assert_eq!(detect_endian(b""), Endianness::Little);
+    assert_eq!(detect_endian(b"garbage, no headers"), Endianness::Little);
+
+    let mut builder = ImageBuilder::new(Endianness::Big);
+    builder.raw(&[0xde, 0xad, 0xbe, 0xef]);
+    builder.inode(&InodeSpec::dir(1));
+    assert_eq!(detect_endian(&builder.finish()), Endianness::Big);
+
+    let mut builder = ImageBuilder::new(Endianness::Big);
+    builder.raw(&vec![0u8; (1 << 20) + 16]);
+    builder.inode(&InodeSpec::dir(1));
+    assert_eq!(
+        detect_endian(&builder.finish()),
+        Endianness::Little,
+        "headers past the 1 MiB probe should not be seen"
+    );
+}
+
+#[test]
+fn ignore_crc_policy_skips_data_crc_checks() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"bad", DT_REG);
+    builder.inode(&InodeSpec::file(3, b"data").with_data_crc(0));
+
+    let extraction = run(
+        &builder.finish(),
+        &ExtractOptions {
+            crc_policy: CrcPolicy::Ignore,
+            ..ExtractOptions::default()
+        },
+    );
+
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(fs::read(extraction.path("bad")).expect("bad"), b"data");
+}
+
+#[test]
+fn symlink_target_with_nul_byte_is_skipped() {
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 4, b"link", common::DT_LNK);
+    builder.inode(&InodeSpec::symlink(4, b"target").with_isize(10));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert!(extraction.report.skipped >= 1);
+    assert!(!extraction.path("link").exists());
+}
+
+#[test]
+fn orphan_duplicating_a_walked_path_is_skipped() {
+    let mut builder = base_image(Endianness::Little);
+    builder.add_dir(1, b"a", 2);
+    builder.add_file(2, b"b", 3, b"walked");
+    builder.dirent(99, 1, 6, b"a", common::DT_DIR);
+    builder.inode(&InodeSpec::dir(6));
+    builder.dirent(6, 1, 7, b"b", DT_REG);
+    builder.inode(&InodeSpec::file(7, b"orphan"));
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+
+    assert_eq!(extraction.report.tree.entries, 2);
+    assert_eq!(fs::read(extraction.path("a/b")).expect("a/b"), b"walked");
+}
+
+#[test]
+fn depth_limit_falls_back_to_orphan_extraction() {
+    fn find_named(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_named(&path, name) {
+                    return Some(found);
+                }
+            } else if entry.file_name() == name {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    let mut builder = base_image(Endianness::Little);
+    let mut parent = 1;
+    for ino in 2..=262u32 {
+        builder.dirent(parent, 1, ino, b"d", common::DT_DIR);
+        builder.inode(&InodeSpec::dir(ino));
+        parent = ino;
+    }
+    builder.add_file(parent, b"leaf", 263, b"deep");
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+    let leaf = find_named(&extraction.dest, "leaf").expect("leaf extracted via orphan fallback");
+    assert_eq!(fs::read(leaf).expect("leaf"), b"deep");
+    assert!(extraction.report.tree.warnings > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn preserve_owner_keeps_setuid_bit() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use jeffers::MetadataOptions;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let meta = fs::metadata(temp.path()).expect("temp metadata");
+    let mut spec = InodeSpec::file(3, b"data");
+    spec.mode = 0o104_755;
+    spec.uid = u16::try_from(meta.uid()).expect("uid fits");
+    spec.gid = u16::try_from(meta.gid()).expect("gid fits");
+
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"suid", DT_REG);
+    builder.inode(&spec);
+
+    let extraction = run(
+        &builder.finish(),
+        &ExtractOptions {
+            metadata: MetadataOptions {
+                owner: true,
+                ..MetadataOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+
+    let mode = fs::metadata(extraction.path("suid"))
+        .expect("suid metadata")
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o4000, 0, "setuid bit lost after chown");
 }

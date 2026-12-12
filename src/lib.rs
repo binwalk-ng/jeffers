@@ -9,7 +9,6 @@
 #![warn(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-pub mod cli;
 pub mod compression;
 pub mod crc;
 pub mod error;
@@ -21,6 +20,8 @@ pub mod scan;
 pub mod structures;
 
 pub use error::{Error, Result};
-pub use extract::{ExtractOptions, ExtractReport, NamePolicy, extract};
+pub use extract::{ExtractOptions, ExtractReport, MetadataOptions, NamePolicy, extract};
 pub use image::Image;
-pub use scan::{NodeIndex, ScanOptions, ScanStats, detect_endian, scan, scan_with_options};
+pub use scan::{
+    CrcPolicy, NodeIndex, ScanOptions, ScanStats, detect_endian, scan, scan_with_options,
+};

@@ -9,6 +9,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors returned while scanning or extracting a JFFS2 image.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An I/O operation failed.
     #[error("I/O error: {0}")]

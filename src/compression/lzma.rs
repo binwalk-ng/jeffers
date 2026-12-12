@@ -24,7 +24,7 @@ pub fn decompress(data: &[u8], dsize: usize) -> Result<Vec<u8>> {
     stream.extend_from_slice(&LZMA_DICT_SIZE.to_le_bytes());
     stream.extend_from_slice(&(dsize as u64).to_le_bytes());
     stream.extend_from_slice(data);
-    decode(&stream)
+    decode(&stream, dsize)
 }
 
 /// Decompress a JFFS2 LZMA stream with a 5-byte header but no size field.
@@ -39,16 +39,19 @@ pub fn decompress_no_size(data: &[u8], dsize: usize) -> Result<Vec<u8>> {
     stream.extend_from_slice(&data[..5]);
     stream.extend_from_slice(&(dsize as u64).to_le_bytes());
     stream.extend_from_slice(&data[5..]);
-    decode(&stream)
+    decode(&stream, dsize)
 }
 
-fn decode(stream: &[u8]) -> Result<Vec<u8>> {
+fn decode(stream: &[u8], dsize: usize) -> Result<Vec<u8>> {
     const MAX_LZMA_MEMORY: usize = 64 << 20;
 
     let mut input = Cursor::new(stream);
     let mut output = Vec::new();
+    // The decoder limit must cover the expected output, not a fixed cap, so
+    // large (already size-limited by the caller) extents still decode.
+    let memlimit = MAX_LZMA_MEMORY.max(dsize.saturating_add(8 << 20));
     let options = lzma_rs::decompress::Options {
-        memlimit: Some(MAX_LZMA_MEMORY),
+        memlimit: Some(memlimit),
         ..Default::default()
     };
     lzma_rs::lzma_decompress_with_options(&mut input, &mut output, &options)

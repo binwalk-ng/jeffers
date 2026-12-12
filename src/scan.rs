@@ -44,13 +44,23 @@ pub struct ScanStats {
     pub old_magic: usize,
 }
 
+/// CRC verification policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CrcPolicy {
+    /// Report mismatches as warnings (header failures still reject the node).
+    #[default]
+    Lenient,
+    /// Treat any CRC mismatch as fatal.
+    Strict,
+    /// Skip node and payload CRC checks. Header CRCs still reject the node.
+    Ignore,
+}
+
 /// Options controlling node scanning.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScanOptions {
-    /// Treat CRC mismatches as fatal.
-    pub strict_crc: bool,
-    /// Skip non-header CRC verification.
-    pub ignore_crc: bool,
+    /// CRC verification policy.
+    pub crc_policy: CrcPolicy,
 }
 
 /// Index of the nodes found in an image.
@@ -78,7 +88,7 @@ impl NodeIndex {
     pub fn latest_inode(&self, ino: u32) -> Option<&Inode> {
         self.inodes
             .get(&ino)
-            .and_then(|nodes| nodes.iter().max_by_key(|node| node.version))
+            .and_then(|nodes| nodes.iter().max_by_key(|node| (node.version, node.offset)))
     }
 }
 
@@ -110,6 +120,67 @@ pub fn detect_endian(image: &[u8]) -> Endianness {
     }
 }
 
+const NEW_MAGIC_LE: [u8; 2] = JFFS2_MAGIC.to_le_bytes();
+const NEW_MAGIC_BE: [u8; 2] = JFFS2_MAGIC.to_be_bytes();
+const OLD_MAGIC_LE: [u8; 2] = JFFS2_OLD_MAGIC.to_le_bytes();
+const OLD_MAGIC_BE: [u8; 2] = JFFS2_OLD_MAGIC.to_be_bytes();
+
+enum CrcGate {
+    Proceed,
+    SkipNode,
+}
+
+fn crc_gate(
+    ok: bool,
+    policy: CrcPolicy,
+    stats: &mut ScanStats,
+    offset: usize,
+    what: &str,
+    header: bool,
+) -> Result<CrcGate> {
+    if ok {
+        return Ok(CrcGate::Proceed);
+    }
+    if header {
+        stats.header_crc_failures += 1;
+        if policy == CrcPolicy::Strict {
+            return Err(Error::CrcMismatch {
+                offset: offset as u64,
+                reason: format!("{what} CRC mismatch"),
+            });
+        }
+        debug!("0x{offset:08X}: {what} CRC mismatch");
+        return Ok(CrcGate::SkipNode);
+    }
+    if policy == CrcPolicy::Ignore {
+        return Ok(CrcGate::Proceed);
+    }
+    if policy == CrcPolicy::Strict {
+        return Err(Error::CrcMismatch {
+            offset: offset as u64,
+            reason: format!("{what} CRC mismatch"),
+        });
+    }
+    stats.crc_warnings += 1;
+    warn!("0x{offset:08X}: {what} CRC mismatch");
+    Ok(CrcGate::Proceed)
+}
+
+fn next_magic_offset(image: &[u8], pos: usize, endian: Endianness) -> Option<usize> {
+    let (new_magic, old_magic) = match endian {
+        Endianness::Little => (NEW_MAGIC_LE, OLD_MAGIC_LE),
+        Endianness::Big => (NEW_MAGIC_BE, OLD_MAGIC_BE),
+    };
+    let new_finder = Finder::new(&new_magic);
+    let old_finder = Finder::new(&old_magic);
+    let haystack = &image[pos..];
+    match (new_finder.find(haystack), old_finder.find(haystack)) {
+        (Some(a), Some(b)) => Some(pos + a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(pos + a),
+        (None, None) => None,
+    }
+}
+
 /// Scan an image and collect its nodes.
 ///
 /// # Errors
@@ -123,8 +194,8 @@ pub fn scan(image: &[u8], endian: Endianness) -> Result<NodeIndex> {
 ///
 /// # Errors
 ///
-/// Returns an error if no valid JFFS2 node could be found. When
-/// [`ScanOptions::strict_crc`] is set, a CRC mismatch also aborts the scan.
+/// Returns an error if no valid JFFS2 node could be found. With
+/// [`CrcPolicy::Strict`], a CRC mismatch also aborts the scan.
 #[allow(clippy::too_many_lines)]
 pub fn scan_with_options(
     image: &[u8],
@@ -135,25 +206,10 @@ pub fn scan_with_options(
     let mut dirents = Vec::new();
     let mut inodes: BTreeMap<u32, Vec<Inode>> = BTreeMap::new();
 
-    let new_magic = match endian {
-        Endianness::Little => [0x85, 0x19],
-        Endianness::Big => [0x19, 0x85],
-    };
-    let old_magic = match endian {
-        Endianness::Little => [0x84, 0x19],
-        Endianness::Big => [0x19, 0x84],
-    };
-    let new_finder = Finder::new(&new_magic);
-    let old_finder = Finder::new(&old_magic);
-
     let mut pos = 0usize;
     while pos < image.len() {
-        let next_new = new_finder.find(&image[pos..]).map(|found| pos + found);
-        let next_old = old_finder.find(&image[pos..]).map(|found| pos + found);
-        let offset = match (next_new, next_old) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => break,
+        let Some(offset) = next_magic_offset(image, pos, endian) else {
+            break;
         };
 
         if offset + NODE_HEADER_SIZE > image.len() {
@@ -171,15 +227,17 @@ pub fn scan_with_options(
             continue;
         }
 
-        if !header.hdr_crc_ok(header_bytes) {
-            stats.header_crc_failures += 1;
-            if options.strict_crc && !options.ignore_crc {
-                return Err(Error::CrcMismatch {
-                    offset: offset as u64,
-                    reason: "node header CRC mismatch".into(),
-                });
-            }
-            debug!("0x{offset:08X}: header CRC mismatch");
+        if matches!(
+            crc_gate(
+                header.hdr_crc_ok,
+                options.crc_policy,
+                &mut stats,
+                offset,
+                "node header",
+                true,
+            )?,
+            CrcGate::SkipNode
+        ) {
             pos = offset + 1;
             continue;
         }
@@ -212,28 +270,22 @@ pub fn scan_with_options(
         match NodeType::from_raw(header.nodetype) {
             NodeType::Dirent => match Dirent::parse(node, offset as u64, endian) {
                 Ok(dirent) => {
-                    if !options.ignore_crc {
-                        if !dirent.node_crc_ok {
-                            if options.strict_crc {
-                                return Err(Error::CrcMismatch {
-                                    offset: offset as u64,
-                                    reason: "dirent node CRC mismatch".into(),
-                                });
-                            }
-                            stats.crc_warnings += 1;
-                            warn!("0x{offset:08X}: dirent node CRC mismatch");
-                        }
-                        if !dirent.name_crc_ok {
-                            if options.strict_crc {
-                                return Err(Error::CrcMismatch {
-                                    offset: offset as u64,
-                                    reason: "dirent name CRC mismatch".into(),
-                                });
-                            }
-                            stats.crc_warnings += 1;
-                            warn!("0x{offset:08X}: dirent name CRC mismatch");
-                        }
-                    }
+                    crc_gate(
+                        dirent.node_crc_ok,
+                        options.crc_policy,
+                        &mut stats,
+                        offset,
+                        "dirent node",
+                        false,
+                    )?;
+                    crc_gate(
+                        dirent.name_crc_ok,
+                        options.crc_policy,
+                        &mut stats,
+                        offset,
+                        "dirent name",
+                        false,
+                    )?;
                     stats.dirents += 1;
                     stats.nodes += 1;
                     dirents.push(dirent);
@@ -245,16 +297,14 @@ pub fn scan_with_options(
             },
             NodeType::Inode => match Inode::parse(node, offset as u64, endian) {
                 Ok(inode) => {
-                    if !options.ignore_crc && !inode.node_crc_ok {
-                        if options.strict_crc {
-                            return Err(Error::CrcMismatch {
-                                offset: offset as u64,
-                                reason: "inode node CRC mismatch".into(),
-                            });
-                        }
-                        stats.crc_warnings += 1;
-                        warn!("0x{offset:08X}: inode node CRC mismatch");
-                    }
+                    crc_gate(
+                        inode.node_crc_ok,
+                        options.crc_policy,
+                        &mut stats,
+                        offset,
+                        "inode node",
+                        false,
+                    )?;
                     stats.inodes += 1;
                     stats.nodes += 1;
                     inodes.entry(inode.ino).or_default().push(inode);
@@ -291,8 +341,7 @@ pub fn scan_with_options(
             }
         }
 
-        let padded = totlen.saturating_add(3) & !3;
-        pos = offset + padded.max(1);
+        pos = offset + totlen.next_multiple_of(4).max(1);
     }
 
     for versions in inodes.values_mut() {
@@ -314,26 +363,11 @@ pub fn scan_with_options(
 }
 
 fn count_valid_headers(image: &[u8], endian: Endianness) -> usize {
-    let new_magic = match endian {
-        Endianness::Little => [0x85, 0x19],
-        Endianness::Big => [0x19, 0x85],
-    };
-    let old_magic = match endian {
-        Endianness::Little => [0x84, 0x19],
-        Endianness::Big => [0x19, 0x84],
-    };
-    let new_finder = Finder::new(&new_magic);
-    let old_finder = Finder::new(&old_magic);
-
     let mut count = 0usize;
     let mut pos = 0usize;
     while pos < image.len() && count < 128 {
-        let next_new = new_finder.find(&image[pos..]).map(|found| pos + found);
-        let next_old = old_finder.find(&image[pos..]).map(|found| pos + found);
-        let offset = match (next_new, next_old) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => break,
+        let Some(offset) = next_magic_offset(image, pos, endian) else {
+            break;
         };
 
         if offset + NODE_HEADER_SIZE > image.len() {
@@ -344,13 +378,9 @@ fn count_valid_headers(image: &[u8], endian: Endianness) -> usize {
             pos = offset + 1;
             continue;
         };
-        if header.magic_ok()
-            && header.hdr_crc_ok(bytes)
-            && header.totlen as usize >= NODE_HEADER_SIZE
-        {
+        if header.magic_ok() && header.hdr_crc_ok && header.totlen as usize >= NODE_HEADER_SIZE {
             count += 1;
-            let padded = (header.totlen as usize).saturating_add(3) & !3;
-            pos = offset + padded.max(1);
+            pos = offset + (header.totlen as usize).next_multiple_of(4).max(1);
         } else {
             pos = offset + 1;
         }
