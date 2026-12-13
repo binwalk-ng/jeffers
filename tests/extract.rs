@@ -126,6 +126,73 @@ fn reconstructs_file_from_multiple_extents() {
 }
 
 #[test]
+fn reconstructs_file_from_mixed_codec_extents() {
+    // Every extent of one file goes through the shared decoder in sequence,
+    // including zlib again after other codecs have used the same buffer.
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(b"zlib|").expect("encode");
+    let zlib_first = encoder.finish().expect("finish");
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(b"|zlib-again").expect("encode");
+    let zlib_second = encoder.finish().expect("finish");
+    // liblzo2's lzo1x_1 output for "hello, lzo world!".
+    let lzo = [
+        34, 104, 101, 108, 108, 111, 44, 32, 108, 122, 111, 32, 119, 111, 114, 108, 100, 33, 17, 0,
+        0,
+    ];
+    let rtime = [b'a', 0, b'b', 0, b'c', 0];
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"zlib|");
+    expected.extend_from_slice(b"raw|");
+    expected.extend_from_slice(&[0, 0, 0, 0]);
+    expected.extend_from_slice(b"hello, lzo world!");
+    expected.extend_from_slice(b"abc");
+    expected.extend_from_slice(b"|zlib-again");
+    let total = u32::try_from(expected.len()).expect("test content is small");
+
+    let mut builder = base_image(Endianness::Little);
+    builder.dirent(1, 1, 3, b"mixed", DT_REG);
+    let mut offset = 0;
+    let mut add = |builder: &mut ImageBuilder, version: u32, spec: InodeSpec<'_>| {
+        let len = spec.dsize;
+        builder.inode(
+            &spec
+                .with_version(version)
+                .with_offset(offset)
+                .with_isize(total),
+        );
+        offset += len;
+    };
+    add(
+        &mut builder,
+        1,
+        InodeSpec::compressed(3, COMPR_ZLIB, &zlib_first, b"zlib|"),
+    );
+    add(&mut builder, 2, InodeSpec::file(3, b"raw|"));
+    add(&mut builder, 3, InodeSpec::zeros(3, 4));
+    add(
+        &mut builder,
+        4,
+        InodeSpec::compressed(3, COMPR_LZO, &lzo, b"hello, lzo world!"),
+    );
+    add(
+        &mut builder,
+        5,
+        InodeSpec::compressed(3, COMPR_RTIME, &rtime, b"abc"),
+    );
+    add(
+        &mut builder,
+        6,
+        InodeSpec::compressed(3, COMPR_ZLIB, &zlib_second, b"|zlib-again"),
+    );
+
+    let extraction = run(&builder.finish(), &ExtractOptions::default());
+    assert_eq!(extraction.report.skipped, 0);
+    assert_eq!(fs::read(extraction.path("mixed")).expect("mixed"), expected);
+}
+
+#[test]
 fn decompresses_supported_codecs() {
     let mut builder = base_image(Endianness::Little);
 
