@@ -112,43 +112,50 @@ impl Decoder {
     }
 
     fn zlib_into(&mut self, data: &[u8], dsize: usize) -> Result<()> {
-        // `decompress_vec` writes only into spare capacity, so we schedule
-        // growth: this floor, then roughly doubling.
+        // Growth floor, then roughly doubling.
         const MIN_CHUNK: usize = 32 << 10;
 
         let zlib = self.zlib.get_or_insert_with(|| Decompress::new(true));
         zlib.reset(true);
 
-        // Cap at `dsize + 1`, growing only as bytes are produced (never
-        // pre-reserving `dsize`); `fill`'s length check rejects oversized
-        // expansions. Retained spare capacity is already paid for.
+        // Bound each call by the remaining limit, not by spare capacity
+        // (which may be retained from a larger extent): grow toward
+        // `dsize + 1` only as bytes are produced, and let `fill`'s length
+        // check reject oversized expansions at the sentinel byte.
         let limit = dsize.saturating_add(1);
         let mut input = data;
         loop {
-            if self.out.len() == self.out.capacity() {
-                if self.out.len() >= limit {
-                    break;
-                }
-                let additional =
-                    (limit - self.out.len()).min(self.out.len().saturating_add(1).max(MIN_CHUNK));
-                reserve_exact(&mut self.out, additional)?;
+            if self.out.len() >= limit {
+                break;
             }
 
+            let start = self.out.len();
+            let target = start + (limit - start).min(start.saturating_add(1).max(MIN_CHUNK));
+            let missing = target.saturating_sub(self.out.capacity());
+            if missing > 0 {
+                reserve_exact(&mut self.out, missing)?;
+            }
+            self.out.resize(target, 0);
+
             let before_in = zlib.total_in();
-            let before_len = self.out.len();
+            let before_out = zlib.total_out();
             let status = zlib
-                .decompress_vec(input, &mut self.out, FlushDecompress::None)
+                .decompress(input, &mut self.out[start..target], FlushDecompress::None)
                 .map_err(|err| Error::Decompression(format!("zlib: {err}")))?;
             let consumed = usize::try_from(zlib.total_in() - before_in)
                 .unwrap_or(usize::MAX)
                 .min(input.len());
+            let written = usize::try_from(zlib.total_out() - before_out)
+                .unwrap_or(usize::MAX)
+                .min(target - start);
+            self.out.truncate(start + written);
             input = &input[consumed..];
 
             if matches!(status, Status::StreamEnd) {
                 break;
             }
-            if consumed == 0 && self.out.len() == before_len {
-                // Stalled with spare capacity: input ran out.
+            if consumed == 0 && written == 0 {
+                // Stalled with output space available: input ran out.
                 return Err(Error::Decompression("zlib: unexpected end of input".into()));
             }
         }
@@ -310,6 +317,23 @@ mod tests {
         let mut decoder = Decoder::new();
         assert!(decoder.decompress(COMPR_ZLIB, &compressed, 10).is_err());
         assert!(decoder.decompress(COMPR_ZLIB, b"", 64).is_err());
+        assert_eq!(
+            decoder.decompress(COMPR_ZLIB, &compressed, 64).unwrap(),
+            [b'x'; 64]
+        );
+
+        // Retained capacity from a large extent must not widen the cap for
+        // a later small extent: oversized output stops at the sentinel.
+        let big = zlib_stream(&vec![b'z'; 100_000]);
+        assert_eq!(
+            decoder.decompress(COMPR_ZLIB, &big, 100_000).unwrap().len(),
+            100_000
+        );
+        let err = decoder.decompress(COMPR_ZLIB, &compressed, 10).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "decompression failed: expected 10 decompressed bytes, got 11"
+        );
         assert_eq!(
             decoder.decompress(COMPR_ZLIB, &compressed, 64).unwrap(),
             [b'x'; 64]
