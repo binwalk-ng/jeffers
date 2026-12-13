@@ -28,10 +28,10 @@ pub const COMPR_LZMA: u8 = 0x08;
 /// LZMA compression with a properties/dictionary header but no size.
 pub const COMPR_LZMA_NO_SIZE: u8 = 0x15;
 
-fn reserve_exact(out: &mut Vec<u8>, len: usize) -> Result<()> {
-    out.try_reserve_exact(len)
+fn reserve_exact(out: &mut Vec<u8>, additional: usize) -> Result<()> {
+    out.try_reserve_exact(additional)
         .map_err(|_| Error::AllocationFailed {
-            size: u64::try_from(len).unwrap_or(u64::MAX),
+            size: u64::try_from(additional).unwrap_or(u64::MAX),
         })
 }
 
@@ -131,10 +131,9 @@ impl Decoder {
 
             let start = self.out.len();
             let target = start + (limit - start).min(start.saturating_add(1).max(MIN_CHUNK));
-            let missing = target.saturating_sub(self.out.capacity());
-            if missing > 0 {
-                reserve_exact(&mut self.out, missing)?;
-            }
+            // Reserve from length, so this covers the resize below (a
+            // no-op when retained capacity already reaches `target`).
+            reserve_exact(&mut self.out, target - start)?;
             self.out.resize(target, 0);
 
             let before_in = zlib.total_in();
@@ -338,5 +337,18 @@ mod tests {
             decoder.decompress(COMPR_ZLIB, &compressed, 64).unwrap(),
             [b'x'; 64]
         );
+    }
+
+    #[test]
+    fn zlib_growth_reserves_exactly_from_length() {
+        // Growth must reserve from the current length, not capacity, or a
+        // later `resize` allocates with its own growth policy (observed
+        // capacity overshooting the exact 100_001 target).
+        let mut decoder = Decoder::new();
+        let mid = zlib_stream(&vec![b'y'; 40_000]);
+        decoder.decompress(COMPR_ZLIB, &mid, 40_000).unwrap();
+        let big = zlib_stream(&vec![b'z'; 100_000]);
+        decoder.decompress(COMPR_ZLIB, &big, 100_000).unwrap();
+        assert_eq!(decoder.out.capacity(), 100_001);
     }
 }
