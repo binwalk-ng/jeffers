@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use log::{debug, info, warn};
 
+use crate::compression;
 use crate::error::{Error, Result};
-use crate::fs::inode::{InodeView, read_inode_data, write_inode_to_file};
+use crate::fs::inode::{InodeView, read_inode_data_with_decoder, write_inode_to_file_with_decoder};
 use crate::fs::tree::{EntryKind, TreeStats, build_tree};
 use crate::scan::{CrcPolicy, NodeIndex, ScanStats};
 
@@ -91,6 +92,13 @@ impl Default for ExtractOptions {
     }
 }
 
+/// Mutable state shared by the per-entry extraction helpers: the report's
+/// warning counter and the single decoder reused for every extent.
+struct EntryState<'a> {
+    warnings: &'a mut usize,
+    decoder: &'a mut compression::Decoder,
+}
+
 /// Result of an extraction run.
 #[derive(Debug, Clone)]
 pub struct ExtractReport {
@@ -154,6 +162,8 @@ pub fn extract<'a>(
     };
 
     let mut dirs = Vec::new();
+    // One decoder for the whole extraction, reused for every extent.
+    let mut decoder = compression::Decoder::new();
 
     for entry in &tree.entries {
         let Some(target) = target_path(&destination, &entry.path, options.name_policy)? else {
@@ -171,6 +181,11 @@ pub fn extract<'a>(
                 )));
             };
 
+            let mut state = EntryState {
+                warnings: &mut report.warnings,
+                decoder: &mut decoder,
+            };
+
             match entry.kind {
                 EntryKind::Directory => {
                     ensure_directory(&target, options)?;
@@ -184,10 +199,10 @@ pub fn extract<'a>(
                     });
                 }
                 EntryKind::File => {
-                    extract_file(&target, image, &view, options, &mut report.warnings)?;
+                    extract_file(&target, image, &view, options, &mut state)?;
                 }
                 EntryKind::Symlink => {
-                    extract_symlink(&target, image, &view, options, &mut report.warnings)?;
+                    extract_symlink(&target, image, &view, options, &mut state)?;
                 }
                 EntryKind::CharDevice | EntryKind::BlockDevice => {
                     extract_device(
@@ -197,7 +212,7 @@ pub fn extract<'a>(
                         index.endian,
                         entry.kind,
                         options,
-                        &mut report.warnings,
+                        &mut state,
                     )?;
                 }
                 EntryKind::Fifo | EntryKind::Socket | EntryKind::Unknown => {
@@ -516,7 +531,7 @@ fn extract_file(
     image: &[u8],
     view: &InodeView<'_>,
     options: &ExtractOptions,
-    warnings: &mut usize,
+    state: &mut EntryState<'_>,
 ) -> Result<()> {
     if let Ok(_meta) = fs::symlink_metadata(target) {
         if !options.force {
@@ -536,12 +551,13 @@ fn extract_file(
     }
     let mut file = builder.open(target)?;
 
-    if let Err(err) = write_inode_to_file(
+    if let Err(err) = write_inode_to_file_with_decoder(
         &mut file,
         image,
         view.nodes,
         u64::from(view.latest.isize),
         options,
+        state.decoder,
     ) {
         drop(file);
         let _ = fs::remove_file(target);
@@ -559,7 +575,7 @@ fn extract_file(
     )
     .is_err()
     {
-        *warnings += 1;
+        *state.warnings += 1;
     }
 
     Ok(())
@@ -570,7 +586,7 @@ fn extract_symlink(
     image: &[u8],
     view: &InodeView<'_>,
     options: &ExtractOptions,
-    warnings: &mut usize,
+    state: &mut EntryState<'_>,
 ) -> Result<()> {
     let size = view.special_payload_size(true);
     if size > MAX_SYMLINK_TARGET {
@@ -580,7 +596,7 @@ fn extract_symlink(
         });
     }
 
-    let data = read_inode_data(image, view.nodes, size, options)?;
+    let data = read_inode_data_with_decoder(image, view.nodes, size, options, state.decoder)?;
     if data.contains(&0) {
         return Err(Error::InvalidImage(
             "symlink target contains a NUL byte".into(),
@@ -601,7 +617,7 @@ fn extract_symlink(
         let times = file_times(view.latest.atime, view.latest.mtime);
         if let Err(err) = std::fs::set_times_nofollow(target, times) {
             warn!("failed to set symlink times on {}: {err}", target.display());
-            *warnings += 1;
+            *state.warnings += 1;
         }
     }
 
@@ -657,7 +673,7 @@ fn extract_device(
     endian: crate::structures::Endianness,
     kind: EntryKind,
     options: &ExtractOptions,
-    warnings: &mut usize,
+    state: &mut EntryState<'_>,
 ) -> Result<()> {
     use rustix::fs::{CWD, FileType, Mode, makedev, mknodat};
 
@@ -671,7 +687,7 @@ fn extract_device(
         });
     }
 
-    let data = read_inode_data(image, view.nodes, size, options)?;
+    let data = read_inode_data_with_decoder(image, view.nodes, size, options, state.decoder)?;
     let device = decode_device(&data, endian)
         .ok_or_else(|| Error::InvalidImage("invalid device node payload".into()))?;
 
@@ -714,7 +730,7 @@ fn extract_device(
     )
     .is_err()
     {
-        *warnings += 1;
+        *state.warnings += 1;
     }
 
     Ok(())
@@ -738,7 +754,7 @@ fn extract_device(
     _endian: crate::structures::Endianness,
     _kind: EntryKind,
     _options: &ExtractOptions,
-    _warnings: &mut usize,
+    _state: &mut EntryState<'_>,
 ) -> Result<()> {
     Err(Error::UnsupportedPlatform("device nodes".into()))
 }

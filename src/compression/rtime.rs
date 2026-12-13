@@ -4,11 +4,14 @@
 
 use crate::error::{Error, Result};
 
-/// Decompress an RTIME stream into exactly `destlen` bytes.
-pub fn decompress(data: &[u8], destlen: usize) -> Result<Vec<u8>> {
-    let mut out = super::zeroed_buffer(destlen)?;
+/// Decompress an RTIME stream into `out` (cleared first; capacity is
+/// retained for the next extent), producing exactly `destlen` bytes.
+pub fn decompress_into(data: &[u8], destlen: usize, out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    super::reserve_exact(out, destlen)?;
+    out.resize(destlen, 0);
     if destlen == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
     let mut positions = [0usize; 256];
@@ -52,12 +55,18 @@ pub fn decompress(data: &[u8], destlen: usize) -> Result<Vec<u8>> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decompress(data: &[u8], destlen: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        decompress_into(data, destlen, &mut out)?;
+        Ok(out)
+    }
 
     #[test]
     fn literal() {

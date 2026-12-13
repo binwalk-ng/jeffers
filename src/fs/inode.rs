@@ -1,6 +1,5 @@
 //! Inode data reconstruction.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -67,6 +66,18 @@ pub fn read_inode_data(
     size: u64,
     options: &ExtractOptions,
 ) -> Result<Vec<u8>> {
+    let mut decoder = compression::Decoder::new();
+    read_inode_data_with_decoder(image, nodes, size, options, &mut decoder)
+}
+
+/// [`read_inode_data`] reusing a caller-owned decoder across inodes.
+pub(crate) fn read_inode_data_with_decoder(
+    image: &[u8],
+    nodes: &[Inode],
+    size: u64,
+    options: &ExtractOptions,
+    decoder: &mut compression::Decoder,
+) -> Result<Vec<u8>> {
     check_size(size, options)?;
     let total = size;
     let size = usize::try_from(size).map_err(|_| Error::AllocationFailed { size })?;
@@ -77,7 +88,7 @@ pub fn read_inode_data(
 
     for (node, start, needed) in live_extents(nodes, total) {
         let start = usize::try_from(start).map_err(|_| Error::AllocationFailed { size: total })?;
-        let data = node_data(image, node, needed, options)?;
+        let data = node_data(image, node, needed, options, decoder)?;
         let count = data.len().min(needed);
         out[start..start + count].copy_from_slice(&data[..count]);
     }
@@ -101,11 +112,24 @@ pub fn write_inode_to_file(
     size: u64,
     options: &ExtractOptions,
 ) -> Result<()> {
+    let mut decoder = compression::Decoder::new();
+    write_inode_to_file_with_decoder(file, image, nodes, size, options, &mut decoder)
+}
+
+/// [`write_inode_to_file`] reusing a caller-owned decoder across inodes.
+pub(crate) fn write_inode_to_file_with_decoder(
+    file: &mut File,
+    image: &[u8],
+    nodes: &[Inode],
+    size: u64,
+    options: &ExtractOptions,
+    decoder: &mut compression::Decoder,
+) -> Result<()> {
     check_size(size, options)?;
     file.set_len(size)?;
 
     for (node, start, needed) in live_extents(nodes, size) {
-        let data = node_data(image, node, needed, options)?;
+        let data = node_data(image, node, needed, options, decoder)?;
         let count = needed.min(data.len());
 
         file.seek(SeekFrom::Start(start))?;
@@ -124,21 +148,21 @@ fn live_extents(nodes: &[Inode], size: u64) -> Vec<(&Inode, u64, usize)> {
     let stale = stale_extents(nodes, size);
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_key(|&index| (nodes[index].version, nodes[index].image_offset));
-    order
-        .into_iter()
-        .filter_map(|index| {
-            let node = &nodes[index];
-            if node.dsize == 0 || stale[index] {
-                return None;
-            }
-            let start = u64::from(node.offset);
-            if start >= size {
-                return None;
-            }
-            let needed = usize::try_from((size - start).min(u64::from(node.dsize))).ok()?;
-            (needed > 0).then_some((node, start, needed))
-        })
-        .collect()
+    // At most one live extent per node; reserve that bound up front.
+    let mut live = Vec::with_capacity(nodes.len());
+    live.extend(order.into_iter().filter_map(|index| {
+        let node = &nodes[index];
+        if node.dsize == 0 || stale[index] {
+            return None;
+        }
+        let start = u64::from(node.offset);
+        if start >= size {
+            return None;
+        }
+        let needed = usize::try_from((size - start).min(u64::from(node.dsize))).ok()?;
+        (needed > 0).then_some((node, start, needed))
+    }));
+    live
 }
 
 const fn check_size(size: u64, options: &ExtractOptions) -> Result<()> {
@@ -246,12 +270,13 @@ fn node_data<'a>(
     node: &Inode,
     needed: usize,
     options: &ExtractOptions,
-) -> Result<Cow<'a, [u8]>> {
+    decoder: &'a mut compression::Decoder,
+) -> Result<&'a [u8]> {
     check_extent_size(node, options)?;
 
     let dsize = node.dsize as usize;
-    let data = if node.compr == compression::COMPR_ZERO {
-        Cow::Owned(compression::zeroed_buffer(needed.min(dsize))?)
+    let data: &'a [u8] = if node.compr == compression::COMPR_ZERO {
+        decoder.zeroed(needed.min(dsize))?
     } else {
         let compressed = image
             .get(node.data_range.clone())
@@ -260,6 +285,8 @@ fn node_data<'a>(
                 reason: "inode data range is outside the image".into(),
             })?;
         match node.compr {
+            // Uncompressed extents borrow from the image; other codecs
+            // fill the decoder's reused buffer.
             compression::COMPR_NONE | compression::COMPR_COPY => {
                 if compressed.len() != dsize {
                     return Err(Error::Decompression(format!(
@@ -267,13 +294,13 @@ fn node_data<'a>(
                         compressed.len()
                     )));
                 }
-                Cow::Borrowed(compressed)
+                compressed
             }
-            _ => Cow::Owned(compression::decompress(node.compr, compressed, dsize)?),
+            _ => decoder.decompress(node.compr, compressed, dsize)?,
         }
     };
 
-    verify_data_crc(node, &data, options)?;
+    verify_data_crc(node, data, options)?;
     Ok(data)
 }
 
